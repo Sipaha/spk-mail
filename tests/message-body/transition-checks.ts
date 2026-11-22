@@ -134,6 +134,8 @@ export async function runTransitionChecks(checkpoint: (stage: string, evidence: 
   main.style.width = '350px'
   await observe(6)
   check(first().clientHeight > wide, 'Width changes must remeasure wrapped email text')
+  const fluidContent = first().contentDocument!.querySelector<HTMLElement>('[data-spk-fit="content"]')!
+  check(first().contentWindow!.getComputedStyle(fluidContent).transform === 'none', 'Fluid email must stay unscaled at narrow widths')
   main.style.width = ''
   paragraph.remove()
   await observe(6)
@@ -144,5 +146,136 @@ export async function runTransitionChecks(checkpoint: (stage: string, evidence: 
   check(first().clientHeight === viewportStart, 'Viewport-relative mail must not cause an iframe resize feedback loop')
   evidence.viewportHeight = sample()
   await checkpoint('viewport-height', evidence.viewportHeight)
+
+  // Fixed-width centered table email (Mattermost 640px notification without
+  // <style> @media rules): must stay centered and unclipped across narrow/wide
+  // resizes in both Dark adapted and Original modes with accurate height.
+  const measureFixedLayout = () => {
+    const f = first()
+    const d = f.contentDocument!
+    const win = f.contentWindow!
+    const content = d.querySelector<HTMLElement>('[data-spk-fit="content"]')!
+    const card = d.getElementById('mm-card')!
+    const heading = d.getElementById('mm-heading')!
+    const cta = d.getElementById('mm-cta')!
+    const cardRect = card.getBoundingClientRect()
+    const headingRect = heading.getBoundingClientRect()
+    const ctaRect = cta.getBoundingClientRect()
+    const frameWidth = f.clientWidth
+    const frameHeight = f.clientHeight
+    const frameCenter = frameWidth / 2
+    return {
+      frameWidth,
+      frameHeight,
+      transform: win.getComputedStyle(content).transform,
+      cardLeft: cardRect.left,
+      cardRight: cardRect.right,
+      cardBottom: cardRect.bottom,
+      cardCenterOffset: Math.abs((cardRect.left + cardRect.right) / 2 - frameCenter),
+      headingRight: headingRect.right,
+      ctaCenterOffset: Math.abs((ctaRect.left + ctaRect.right) / 2 - frameCenter),
+      ctaRight: ctaRect.right,
+      cardBg: win.getComputedStyle(card).backgroundColor,
+    }
+  }
+  const assertFixedFitsAndCenters = (label: string, expectScaled: boolean, expectDark: boolean) => {
+    const m = measureFixedLayout()
+    check(m.cardLeft >= 0, `${label}: card left edge clipped (${m.cardLeft})`)
+    check(m.cardRight <= m.frameWidth + 1.5, `${label}: card right edge clipped (${m.cardRight} > ${m.frameWidth})`)
+    check(m.headingRight <= m.frameWidth + 1.5, `${label}: heading right edge clipped (${m.headingRight} > ${m.frameWidth})`)
+    check(m.ctaRight <= m.frameWidth + 1.5, `${label}: CTA right edge clipped (${m.ctaRight} > ${m.frameWidth})`)
+    check(m.cardCenterOffset <= 2.5, `${label}: card center drifted from pane center by ${m.cardCenterOffset}px`)
+    check(m.ctaCenterOffset <= 2.5, `${label}: CTA center drifted from pane center by ${m.ctaCenterOffset}px`)
+    check(m.cardBottom <= m.frameHeight + 1, `${label}: iframe height truncated card (${m.cardBottom} > ${m.frameHeight})`)
+    check(m.frameHeight - m.cardBottom < 90, `${label}: excess blank space below email (${m.frameHeight - m.cardBottom}px)`)
+    if (expectScaled) {
+      check(m.transform !== 'none', `${label}: expected scale transform when narrower than 640px`)
+    } else {
+      check(m.transform === 'none', `${label}: expected unscaled layout when wide enough (${m.transform})`)
+    }
+    if (expectDark) {
+      check(m.cardBg !== 'rgb(255, 255, 255)', `${label}: expected dark adapted surface`)
+    } else {
+      check(m.cardBg === 'rgb(255, 255, 255)', `${label}: expected authored white surface in Original mode`)
+    }
+    return m
+  }
+
+  document.getElementById('fixed-email')!.click()
+  await observe(12)
+  check(frames().length === 1 && first().clientHeight > 100, 'Fixed-width fixture must render')
+  const fixedWideDark = assertFixedFitsAndCenters('fixed-wide-dark', false, true)
+
+  // Resize narrower to 460px, then 360px (matches narrow reading pane).
+  main.style.width = '460px'
+  await observe(8)
+  const fixedMidDark = assertFixedFitsAndCenters('fixed-460-dark', true, true)
+  check(fixedMidDark.frameHeight < fixedWideDark.frameHeight, 'Scaled narrow email must shrink iframe height proportionally')
+
+  main.style.width = '360px'
+  await observe(8)
+  const fixedNarrowDark = assertFixedFitsAndCenters('fixed-360-dark', true, true)
+  check(fixedNarrowDark.frameHeight < fixedMidDark.frameHeight, 'Narrower scale must reduce iframe height further')
+  await checkpoint('fixed-narrow-dark', fixedNarrowDark)
+
+  // Confirm links, text selection, and wheel forwarding still work while scaled.
+  const scaledOpened: string[] = []
+  const origWinOpen = window.open
+  window.open = ((url: string) => { scaledOpened.push(url); return null }) as typeof window.open
+  try {
+    const cta = first().contentDocument!.getElementById('mm-cta')!
+    check(!cta.hasAttribute('href') && cta.getAttribute('data-spk-href') === 'https://mm.example.test/dm/42', 'Scaled email link must stay disarmed')
+    if (location.protocol !== 'wails:') {
+      cta.dispatchEvent(new MouseEvent('click', { bubbles: true, cancelable: true }))
+      check(scaledOpened.length === 1 && scaledOpened[0] === 'https://mm.example.test/dm/42', 'Scaled email link must route once')
+    }
+  } finally { window.open = origWinOpen }
+  const scaledDoc = first().contentDocument!
+  const scaledRange = scaledDoc.createRange()
+  scaledRange.selectNodeContents(scaledDoc.querySelector('blockquote')!)
+  const scaledSel = first().contentWindow!.getSelection()!
+  scaledSel.removeAllRanges(); scaledSel.addRange(scaledRange)
+  check(scaledSel.toString().includes('narrow pane centering fix'), 'Scaled email text must remain selectable')
+  const prevMainHeight = main.style.height
+  main.style.height = '180px'
+  main.scrollTop = 0
+  scaledDoc.dispatchEvent(new WheelEvent('wheel', { deltaY: 3, deltaMode: 1, bubbles: true, cancelable: true }))
+  check(main.scrollTop === 48, 'Wheel forwarding must still work once on scaled email')
+  main.scrollTop = 0
+  main.style.height = prevMainHeight
+
+  // Toggle Original mode while narrow (360px) and verify centering/fitting.
+  toggle()
+  await observe(12, false)
+  const fixedNarrowOriginal = assertFixedFitsAndCenters('fixed-360-original', true, false)
+  await checkpoint('fixed-narrow-original', fixedNarrowOriginal)
+
+  // Resize back to wide while in Original mode, then toggle back to Dark.
+  main.style.width = ''
+  await observe(8, false)
+  const fixedWideOriginal = assertFixedFitsAndCenters('fixed-wide-original', false, false)
+  toggle()
+  await observe(12, true)
+  const fixedWideRestored = assertFixedFitsAndCenters('fixed-wide-restored', false, true)
+  check(Math.abs(fixedWideRestored.frameHeight - fixedWideDark.frameHeight) <= 2, 'Wide -> narrow -> wide round-trip must restore exact unscaled height')
+
+  // Stability check after repeated resizes: no ResizeObserver/MutationObserver loop.
+  for (const w of ['480px', '350px', '520px', '390px', '']) {
+    main.style.width = w
+    await nextFrame()
+  }
+  await observe(10)
+  const settledHeight = first().clientHeight
+  await observe(12)
+  check(first().clientHeight === settledHeight, 'Repeated resizes must settle with no observer feedback loop')
+  evidence.fixedLayout = {
+    fixedWideDark,
+    fixedMidDark,
+    fixedNarrowDark,
+    fixedNarrowOriginal,
+    fixedWideOriginal,
+    fixedWideRestored,
+  }
+  await checkpoint('fixed-wide-restored', evidence.fixedLayout)
   return evidence
 }
