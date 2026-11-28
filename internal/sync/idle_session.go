@@ -103,10 +103,13 @@ func (w *AccountWorker) runIDLE(ctx context.Context, acc storage.AccountRow, fol
 			attempt++
 		}
 
-		select {
-		case <-ctx.Done():
+		woke, cancelled := waitWithWakeDetection(ctx, wait, w.waitClk)
+		if cancelled {
 			return
-		case <-time.After(wait):
+		}
+		if woke {
+			slog.Info("IDLE reconnect: wake from sleep detected, resetting backoff", "account_id", acc.ID, "folder", folder)
+			attempt = 0
 		}
 	}
 }

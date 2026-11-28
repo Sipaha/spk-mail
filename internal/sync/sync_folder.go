@@ -113,6 +113,9 @@ func (w *AccountWorker) syncFolder(ctx context.Context, c *imap.Client, folderID
 		}
 		if _, err := w.syncFlagDeltas(ctx, c, folderID, state.HighestModSeq); err != nil {
 			slog.Warn("flag delta sync failed", "account_id", w.accountID, "folder", name, "err", err)
+			if c.IsClosed() {
+				return err
+			}
 		}
 		return nil
 	}
@@ -253,6 +256,9 @@ func (w *AccountWorker) syncFolder(ctx context.Context, c *imap.Client, folderID
 	// CONDSTORE or when the watermark is current.
 	if _, err := w.syncFlagDeltas(ctx, c, folderID, state.HighestModSeq); err != nil {
 		slog.Warn("flag delta sync failed", "account_id", w.accountID, "folder", name, "err", err)
+		if c.IsClosed() {
+			return err
+		}
 	}
 	return nil
 }

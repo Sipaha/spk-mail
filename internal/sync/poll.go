@@ -50,6 +50,7 @@ func (w *AccountWorker) runPollLoop(ctx context.Context, acc storage.AccountRow,
 	defer t.Stop()
 
 	ticks := 0
+	retryDiscovery := false
 	for {
 		immediate := false
 		select {
@@ -75,12 +76,17 @@ func (w *AccountWorker) runPollLoop(ctx context.Context, acc storage.AccountRow,
 			}
 		}
 
-		discoverFolders := ticks > 0 && ticks%10 == 0
+		discoverFolders := (ticks > 0 && ticks%10 == 0) || (retryDiscovery && len(targets) == 0)
 		if len(targets) == 0 && !discoverFolders && !immediate {
 			continue
 		}
 
-		w.runPollTick(ctx, acc, &targets, addTarget, discoverFolders)
+		discoveredOK := w.runPollTick(ctx, acc, &targets, addTarget, discoverFolders)
+		if discoverFolders {
+			retryDiscovery = !discoveredOK && len(targets) == 0
+		} else if len(targets) > 0 {
+			retryDiscovery = false
+		}
 	}
 }
 
@@ -90,14 +96,14 @@ func (w *AccountWorker) runPollTick(
 	targets *[]folderTarget,
 	addTarget func(folderTarget) bool,
 	discoverFolders bool,
-) {
+) bool {
 	pw, err := w.secrets.Get(fmt.Sprintf("account:%d", acc.ID))
 	if err != nil {
 		if ctx.Err() == nil {
 			slog.Warn("poll: secrets get failed", "account_id", acc.ID, "err", err)
 			w.reportPollFailure(*targets, err)
 		}
-		return
+		return false
 	}
 
 	c, err := w.dialConfiguredClient(ctx, acc, pw)
@@ -106,7 +112,7 @@ func (w *AccountWorker) runPollTick(
 			slog.Warn("poll: dial failed", "account_id", acc.ID, "err", err)
 			w.reportPollFailure(*targets, err)
 		}
-		return
+		return false
 	}
 	stopClose := context.AfterFunc(ctx, func() { _ = c.Close() })
 	defer func() {
@@ -114,6 +120,7 @@ func (w *AccountWorker) runPollTick(
 		_ = c.Close()
 	}()
 
+	discoveredOK := !discoverFolders
 	if discoverFolders {
 		listed, lerr := c.ListFolders(ctx)
 		if lerr != nil {
@@ -121,8 +128,9 @@ func (w *AccountWorker) runPollTick(
 				slog.Warn("poll: folder discovery failed", "account_id", acc.ID, "err", lerr)
 				w.reportPollFailure(*targets, lerr)
 			}
-			return
+			return false
 		}
+		discoveredOK = true
 		for _, f := range listed {
 			if f.NoSelect {
 				continue
@@ -143,7 +151,7 @@ func (w *AccountWorker) runPollTick(
 	var inboxErr, otherErr error
 	for _, ft := range *targets {
 		if ctx.Err() != nil {
-			return
+			return discoveredOK
 		}
 		if ft.Role == "inbox" {
 			hasInbox = true
@@ -155,7 +163,7 @@ func (w *AccountWorker) runPollTick(
 		notify := ft.Role == "inbox"
 		if serr := w.syncFolder(ctx, c, fid, ft.Name, ft.Role, notify); serr != nil {
 			if ctx.Err() != nil {
-				return
+				return discoveredOK
 			}
 			if ft.Role == "inbox" {
 				if inboxErr == nil {
@@ -170,7 +178,17 @@ func (w *AccountWorker) runPollTick(
 				}
 				slog.Warn("poll: folder sync failed", "account_id", acc.ID, "folder", ft.Name, "err", serr)
 			}
+			if c.IsClosed() {
+				if ft.Role != "inbox" && otherErr == nil {
+					otherErr = serr
+				}
+				break
+			}
 		}
+	}
+
+	if ctx.Err() != nil {
+		return discoveredOK
 	}
 
 	if hasInbox {
@@ -185,6 +203,7 @@ func (w *AccountWorker) runPollTick(
 	} else {
 		w.setPollState("ok", "")
 	}
+	return discoveredOK
 }
 
 func (w *AccountWorker) reportPollFailure(targets []folderTarget, err error) {

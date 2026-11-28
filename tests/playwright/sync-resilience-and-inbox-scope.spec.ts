@@ -341,7 +341,7 @@ test('synthetic IMAP IDLE drop recovers live mail, outage updates Synced truthfu
 
     // Switch to Sent: shows Outbound reply body.
     await tree.getByText('Sent').click()
-    await expect(page.getByText('Outbound reply body')).toBeVisible({ timeout: 10_000 })
+    await expect(main.getByText('Outbound reply body')).toBeVisible({ timeout: 10_000 })
 
     // Switch back to All mail: shows both messages in Ticket 77.
     await page.getByRole('button', { name: /All mail/i }).click()

@@ -233,8 +233,33 @@ export function useEventStream() {
         }
       }
     })
+    const reconcileAccountStatuses = () => {
+      if (disposed || typeof client.listAccounts !== 'function') return
+      const accounts = useStore.getState().accounts
+      const needsReconcile = accounts.some(a => a.status === 'error' || a.status === 'connecting')
+      if (!needsReconcile) return
+      const seq = ++accountStatusSeq
+      client.listAccounts()
+        .then(list => {
+          if (disposed || seq !== accountStatusSeq) return
+          const st = useStore.getState()
+          st.setAccounts(list)
+          for (const a of list) {
+            st.setAccountDetail(a.id, a.status === 'error' ? (a.detail ?? 'Connection failed') : undefined)
+          }
+        })
+        .catch(err => console.warn('account status reconcile failed', err))
+    }
+
+    window.addEventListener('focus', reconcileAccountStatuses)
+    window.addEventListener('online', reconcileAccountStatuses)
+    const statusTimer = window.setInterval(reconcileAccountStatuses, 60_000)
+
     return () => {
       disposed = true
+      window.removeEventListener('focus', reconcileAccountStatuses)
+      window.removeEventListener('online', reconcileAccountStatuses)
+      window.clearInterval(statusTimer)
       unsub()
     }
   }, [])

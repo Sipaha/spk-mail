@@ -10,6 +10,7 @@ const appName = "spk-mail"
 type AppPaths struct {
 	DBFile      string
 	SecretsFile string
+	LogFile     string
 	DataDir     string // root the content-addressed blob store lives under (<DataDir>/blobs/...)
 }
 
@@ -31,6 +32,7 @@ func Paths() (AppPaths, error) {
 	return AppPaths{
 		DBFile:      filepath.Join(dataDir, "db.sqlite"),
 		SecretsFile: filepath.Join(dataDir, "secrets.bin"),
+		LogFile:     filepath.Join(dataDir, "spk-mail.log"),
 		DataDir:     dataDir,
 	}, nil
 }

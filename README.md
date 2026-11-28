@@ -81,6 +81,7 @@ All on-disk state lives under `~/.spk/spk-mail/` so it sits alongside other SPK 
 |---|---|
 | `~/.spk/spk-mail/db.sqlite` | Messages, threads, attachments metadata, FTS5 index |
 | `~/.spk/spk-mail/secrets.bin` | AES-256-GCM blob of per-account IMAP passwords |
+| `~/.spk/spk-mail/spk-mail.log` | Persistent rotating application log (`0600`, 5 MiB max, up to 2 backups `.1`/`.2`); set `SPK_MAIL_LOG_LEVEL` (`debug`, `info` default, `warn`, `error`) to adjust verbosity |
 | `~/.spk/spk-mail/blobs/...` | Content-addressed attachment blob store |
 | `~/.spk/spk-mail/attachments/...` | Legacy per-message attachment tree (pre-v7 installs only; superseded by the blob store) |
 

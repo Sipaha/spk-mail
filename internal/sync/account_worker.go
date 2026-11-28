@@ -14,11 +14,21 @@ import (
 	"github.com/spk/spk-mail/internal/storage"
 )
 
+var (
+	defaultFlagRetryDelays = []time.Duration{
+		2 * time.Second, 5 * time.Second, 15 * time.Second, 30 * time.Second,
+	}
+	defaultSecondaryRetryDelays = []time.Duration{
+		2 * time.Second, 5 * time.Second, 15 * time.Second, 30 * time.Second, 60 * time.Second,
+	}
+)
+
 // AccountWorker drives one IMAP account: it connects, lists folders, performs
 // the initial UID-based sync (INBOX first so real-time arrivals are never held
 // behind large secondary folders), then either IDLEs (on inbox-role folders
 // when the server supports IDLE) or polls via a single shared poll loop. It
-// also drains durable flag-mutation intents on the primary IMAP session.
+// drains durable flag-mutation intents via short-lived on-demand IMAP sessions
+// only when due intents exist.
 type AccountWorker struct {
 	accountID int64
 	store     storage.Writer
@@ -27,9 +37,8 @@ type AccountWorker struct {
 	em        *events.Emitter
 	// status is the engine's status tracker. nil in tests that build a bare
 	// worker — setStatus tolerates that (the tracker's methods are nil-safe).
-	status    *statusTracker
-	flagOps   chan flagop.Op
-	flagError string
+	status  *statusTracker
+	flagOps chan flagop.Op
 	// syncMu serializes syncFolder per account: while one folder is being
 	// fetched, IDLE/poll-driven syncs of other folders queue up rather than
 	// running in parallel.
@@ -42,14 +51,20 @@ type AccountWorker struct {
 	inboxDetail     string
 	pollState       string
 	pollDetail      string
+	secondaryErr    string
+	flagError       string
 	lastPublished   AccountState
 	hasPublished    bool
 
 	// Optional test overrides; zero values select production defaults.
-	idleMaxLifetime     time.Duration
-	idleCatchupInterval time.Duration
-	pollInterval        time.Duration
-	commandTimeout      time.Duration
+	idleMaxLifetime      time.Duration
+	idleCatchupInterval  time.Duration
+	pollInterval         time.Duration
+	commandTimeout       time.Duration
+	flagPollInterval     time.Duration
+	flagRetryDelays      []time.Duration
+	secondaryRetryDelays []time.Duration
+	waitClk              *waitClock
 }
 
 // NewAccountWorker constructs a worker. It does no I/O.
@@ -71,6 +86,11 @@ func (w *AccountWorker) publishStatusLocked(state, detail string) {
 	}
 	w.lastPublished = cur
 	w.hasPublished = true
+	if detail != "" {
+		slog.Info("account status changed", "account_id", w.accountID, "state", state, "detail", detail)
+	} else {
+		slog.Info("account status changed", "account_id", w.accountID, "state", state)
+	}
 	w.status.set(w.accountID, state, detail)
 	payload := map[string]any{"account_id": w.accountID, "state": state}
 	if detail != "" {
@@ -87,6 +107,8 @@ func (w *AccountWorker) recomputeStatusLocked() {
 		w.publishStatusLocked("error", w.inboxDetail)
 	case w.pollState == "error":
 		w.publishStatusLocked("error", w.pollDetail)
+	case w.secondaryErr != "":
+		w.publishStatusLocked("error", w.secondaryErr)
 	case w.flagError != "":
 		w.publishStatusLocked("error", w.flagError)
 	case w.bootstrapState == "connecting" || w.inboxState == "connecting":
@@ -96,7 +118,8 @@ func (w *AccountWorker) recomputeStatusLocked() {
 	}
 }
 
-// setStatus forces the worker's published status (used for top-level Run errors).
+// setStatus forces the worker's published status (used for top-level Run errors
+// and clean "connecting" resets at the start of runOnce).
 func (w *AccountWorker) setStatus(state, detail string) {
 	w.stateMu.Lock()
 	defer w.stateMu.Unlock()
@@ -107,6 +130,10 @@ func (w *AccountWorker) setStatus(state, detail string) {
 		w.inboxDetail = ""
 		w.pollState = ""
 		w.pollDetail = ""
+		w.secondaryErr = ""
+		w.flagError = ""
+		w.recomputeStatusLocked()
+		return
 	}
 	w.publishStatusLocked(state, detail)
 }
@@ -132,6 +159,13 @@ func (w *AccountWorker) setPollState(state, detail string) {
 	defer w.stateMu.Unlock()
 	w.pollState = state
 	w.pollDetail = detail
+	w.recomputeStatusLocked()
+}
+
+func (w *AccountWorker) setSecondaryError(detail string) {
+	w.stateMu.Lock()
+	defer w.stateMu.Unlock()
+	w.secondaryErr = detail
 	w.recomputeStatusLocked()
 }
 
@@ -171,10 +205,13 @@ type syncedFolderEntry struct {
 }
 
 func (w *AccountWorker) runOnce(ctx context.Context) error {
-	// runCtx is scoped to a single runOnce iteration. IDLE/poll goroutines
-	// derive from it so a backoff-and-retry path tears them down before the
-	// next iteration starts.
+	// runCtx is scoped to a single runOnce iteration. All child goroutines
+	// (runIDLE, runPollLoop, secondary bootstrap retry) derive from runCtx and
+	// are tracked by wg. LIFO defers cancel runCtx first and wait for all child
+	// goroutines to exit before runOnce returns.
 	runCtx, cancel := context.WithCancel(ctx)
+	var wg stdsync.WaitGroup
+	defer wg.Wait()
 	defer cancel()
 
 	acc, err := w.store.GetAccount(runCtx, w.accountID)
@@ -187,19 +224,22 @@ func (w *AccountWorker) runOnce(ctx context.Context) error {
 	}
 
 	w.setStatus("connecting", "")
-	w.setFlagError("")
 
-	c, err := w.dialConfiguredClient(runCtx, acc, pw)
+	bootstrapClient, err := w.dialConfiguredClient(runCtx, acc, pw)
 	if err != nil {
 		return err
 	}
-	stopClose := context.AfterFunc(runCtx, func() { _ = c.Close() })
-	defer func() {
-		stopClose()
-		_ = c.Close()
-	}()
+	stopClose := context.AfterFunc(runCtx, func() { _ = bootstrapClient.Close() })
+	var closeBootstrapOnce stdsync.Once
+	closeBootstrap := func() {
+		closeBootstrapOnce.Do(func() {
+			stopClose()
+			_ = bootstrapClient.Close()
+		})
+	}
+	defer closeBootstrap()
 
-	folders, err := c.ListFolders(runCtx)
+	folders, err := bootstrapClient.ListFolders(runCtx)
 	if err != nil {
 		return err
 	}
@@ -224,12 +264,12 @@ func (w *AccountWorker) runOnce(ctx context.Context) error {
 	// Sync INBOX folders FIRST so real-time inbox sync is never starved behind
 	// huge archive/sent folders, and never report "ok" until INBOX succeeds.
 	for _, f := range inboxFolders {
-		if err := w.syncFolder(runCtx, c, f.id, f.info.Name, f.info.Role, false); err != nil {
+		if err := w.syncFolder(runCtx, bootstrapClient, f.id, f.info.Name, f.info.Role, false); err != nil {
 			return err
 		}
 	}
 
-	hasIDLE := c.HasIDLEContext(runCtx)
+	hasIDLE := bootstrapClient.HasIDLEContext(runCtx)
 	inboxFallbackCh := make(chan folderTarget, len(inboxFolders)+1)
 	var pollTargets []folderTarget
 
@@ -240,7 +280,12 @@ func (w *AccountWorker) runOnce(ctx context.Context) error {
 
 	for _, f := range inboxFolders {
 		if hasIDLE {
-			go w.runIDLE(runCtx, acc, f.info.Name, f.info.Role, inboxFallbackCh)
+			folderName, folderRole := f.info.Name, f.info.Role
+			wg.Add(1)
+			go func() {
+				defer wg.Done()
+				w.runIDLE(runCtx, acc, folderName, folderRole, inboxFallbackCh)
+			}()
 		} else {
 			pollTargets = append(pollTargets, folderTarget{Name: f.info.Name, Role: f.info.Role})
 		}
@@ -255,50 +300,187 @@ func (w *AccountWorker) runOnce(ctx context.Context) error {
 	}
 
 	// One shared poll loop per account prevents O(folders) simultaneous dials.
-	go w.runPollLoop(runCtx, acc, pollTargets, inboxFallbackCh)
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		w.runPollLoop(runCtx, acc, pollTargets, inboxFallbackCh)
+	}()
 
 	// Initial bulk sync for secondary folders proceeds in the background of the
 	// already-active INBOX watcher. Command rejections on individual non-inbox
-	// folders are logged and skipped without poisoning the account.
-	for _, f := range otherFolders {
-		if err := w.flushFlagIntents(runCtx, c); err != nil {
-			return err
+	// folders are logged and skipped. Transport/transient failures are handed to
+	// a dedicated retry loop rather than returning from runOnce and tearing down
+	// healthy INBOX IDLE.
+	var retrySecondary []syncedFolderEntry
+	var firstSecondaryErr error
+	for i, f := range otherFolders {
+		if runCtx.Err() != nil {
+			return nil
 		}
-		if err := w.syncFolder(runCtx, c, f.id, f.info.Name, f.info.Role, false); err != nil {
-			if !imap.IsCommandRejection(err) {
-				return err
+		if err := w.syncFolder(runCtx, bootstrapClient, f.id, f.info.Name, f.info.Role, false); err != nil {
+			if runCtx.Err() != nil {
+				return nil
 			}
-			slog.Warn("initial folder sync rejected", "account_id", w.accountID, "folder_id", f.id, "err", err)
+			if imap.IsCommandRejection(err) {
+				slog.Warn("initial folder sync rejected", "account_id", w.accountID, "folder_id", f.id, "err", err)
+				continue
+			}
+			slog.Warn("initial secondary folder sync failed; scheduling retry", "account_id", w.accountID, "folder_id", f.id, "folder", f.info.Name, "err", err)
+			if firstSecondaryErr == nil {
+				firstSecondaryErr = err
+			}
+			if bootstrapClient.IsClosed() {
+				retrySecondary = append(retrySecondary, otherFolders[i:]...)
+				break
+			}
+			retrySecondary = append(retrySecondary, f)
 		}
+	}
+
+	// Release bootstrap connection immediately after initial secondary sync.
+	// Outbox flag replay opens short-lived IMAP sessions strictly on demand.
+	closeBootstrap()
+
+	if len(retrySecondary) > 0 {
+		w.setSecondaryError(firstSecondaryErr.Error())
+		wg.Add(1)
+		go func(pending []syncedFolderEntry) {
+			defer wg.Done()
+			w.runSecondaryBootstrapRetry(runCtx, acc, pending)
+		}(retrySecondary)
 	}
 
 	// The channel is a wake-up hint only. SQLite owns the queue, including
 	// requests made without a worker and requests interrupted by process exit.
-	ticker := time.NewTicker(time.Second)
+	flagDelays := w.flagRetryDelays
+	if len(flagDelays) == 0 {
+		flagDelays = defaultFlagRetryDelays
+	}
+	pollTick := w.flagPollInterval
+	if pollTick <= 0 {
+		pollTick = time.Second
+	}
+	ticker := time.NewTicker(pollTick)
 	defer ticker.Stop()
+
+	flagAttempt := 0
 	for {
-		if c.IsClosed() {
-			pwFresh, serr := w.secrets.Get(fmt.Sprintf("account:%d", acc.ID))
-			if serr != nil {
-				return serr
+		if err := w.drainFlagIntentsOnDemand(runCtx, acc); err != nil {
+			if runCtx.Err() != nil {
+				return nil
 			}
-			nextC, derr := w.dialConfiguredClient(runCtx, acc, pwFresh)
-			if derr != nil {
-				return derr
+			d := flagDelays[min(flagAttempt, len(flagDelays)-1)]
+			flagAttempt++
+			slog.Warn("flag sync failed; retrying locally", "account_id", w.accountID, "attempt", flagAttempt, "retry_in", d, "err", err)
+			w.setFlagError(err.Error())
+			woke, cancelled := waitWithWakeDetection(runCtx, d, w.waitClk)
+			if cancelled {
+				return nil
 			}
-			stopClose()
-			_ = c.Close()
-			c = nextC
-			stopClose = context.AfterFunc(runCtx, func() { _ = c.Close() })
+			if woke {
+				slog.Info("flag sync: wake from sleep detected, resetting backoff", "account_id", w.accountID)
+				flagAttempt = 0
+			}
+			continue
 		}
-		if err := w.flushFlagIntents(runCtx, c); err != nil {
-			return err
+		if flagAttempt > 0 {
+			slog.Info("flag sync recovered", "account_id", w.accountID)
+			flagAttempt = 0
 		}
 		select {
 		case <-runCtx.Done():
 			return nil
 		case <-w.flagOps:
 		case <-ticker.C:
+		}
+	}
+}
+
+// runSecondaryBootstrapRetry finishes initial sync for any non-INBOX folders
+// (including trash/spam, which are excluded from periodic poll) that failed
+// during bootstrap. Each attempt uses a fresh on-demand IMAP connection and
+// keeps secondaryErr set until every folder succeeds or is rejected (NO/BAD).
+func (w *AccountWorker) runSecondaryBootstrapRetry(ctx context.Context, acc storage.AccountRow, pending []syncedFolderEntry) {
+	delays := w.secondaryRetryDelays
+	if len(delays) == 0 {
+		delays = defaultSecondaryRetryDelays
+	}
+	attempt := 0
+	for len(pending) > 0 {
+		d := delays[min(attempt, len(delays)-1)]
+		attempt++
+		woke, cancelled := waitWithWakeDetection(ctx, d, w.waitClk)
+		if cancelled {
+			return
+		}
+		if woke {
+			slog.Info("secondary bootstrap retry: wake from sleep detected, resetting backoff", "account_id", w.accountID)
+			attempt = 0
+		}
+
+		pw, err := w.secrets.Get(fmt.Sprintf("account:%d", acc.ID))
+		if err != nil {
+			if ctx.Err() != nil {
+				return
+			}
+			slog.Warn("secondary bootstrap retry: secrets get failed", "account_id", w.accountID, "err", err)
+			w.setSecondaryError(err.Error())
+			continue
+		}
+
+		c, err := w.dialConfiguredClient(ctx, acc, pw)
+		if err != nil {
+			if ctx.Err() != nil {
+				return
+			}
+			slog.Warn("secondary bootstrap retry: dial failed", "account_id", w.accountID, "attempt", attempt, "err", err)
+			w.setSecondaryError(err.Error())
+			continue
+		}
+		stopClose := context.AfterFunc(ctx, func() { _ = c.Close() })
+
+		var remaining []syncedFolderEntry
+		var lastErr error
+		for i, f := range pending {
+			if ctx.Err() != nil {
+				stopClose()
+				_ = c.Close()
+				return
+			}
+			if serr := w.syncFolder(ctx, c, f.id, f.info.Name, f.info.Role, false); serr != nil {
+				if ctx.Err() != nil {
+					stopClose()
+					_ = c.Close()
+					return
+				}
+				if imap.IsCommandRejection(serr) {
+					slog.Warn("secondary bootstrap retry folder rejected", "account_id", w.accountID, "folder_id", f.id, "folder", f.info.Name, "err", serr)
+					continue
+				}
+				slog.Warn("secondary bootstrap retry folder failed", "account_id", w.accountID, "folder_id", f.id, "folder", f.info.Name, "err", serr)
+				if lastErr == nil {
+					lastErr = serr
+				}
+				if c.IsClosed() {
+					remaining = append(remaining, pending[i:]...)
+					break
+				}
+				remaining = append(remaining, f)
+				continue
+			}
+			slog.Info("secondary bootstrap folder recovered", "account_id", w.accountID, "folder_id", f.id, "folder", f.info.Name)
+		}
+		stopClose()
+		_ = c.Close()
+
+		pending = remaining
+		if len(pending) == 0 {
+			slog.Info("secondary bootstrap retry completed", "account_id", w.accountID)
+			w.setSecondaryError("")
+			return
+		}
+		if lastErr != nil {
+			w.setSecondaryError(lastErr.Error())
 		}
 	}
 }

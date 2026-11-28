@@ -260,3 +260,120 @@ describe('useEventStream coalescing, AccountStatus, and folder-scoped markRead',
     await waitFor(() => expect(markRead).toHaveBeenCalledWith([101]))
   })
 })
+
+describe('useEventStream account status reconciliation', () => {
+  it('reconciles via listAccounts on focus, online, and 60s timer when an account is in error or connecting', async () => {
+    vi.useFakeTimers()
+    try {
+      listAccounts.mockResolvedValue([
+        { id: 1, name: 'Test', email: 'a@example.com', color: '#3b82f6', status: 'ok' },
+      ])
+      useStore.setState({
+        accounts: [{ id: 1, name: 'Test', email: 'a@example.com', color: '#3b82f6', status: 'error', detail: 'dial failed' }],
+        accountDetail: { 1: 'dial failed' },
+      })
+
+      render(<EventHarness />)
+
+      window.dispatchEvent(new Event('focus'))
+      await Promise.resolve()
+      await Promise.resolve()
+      expect(listAccounts).toHaveBeenCalledTimes(1)
+      expect(useStore.getState().accounts[0]?.status).toBe('ok')
+      expect(useStore.getState().accountDetail[1]).toBeUndefined()
+
+      // Switch to connecting and test online event.
+      useStore.setState({
+        accounts: [{ id: 1, name: 'Test', email: 'a@example.com', color: '#3b82f6', status: 'connecting' }],
+      })
+      window.dispatchEvent(new Event('online'))
+      await Promise.resolve()
+      await Promise.resolve()
+      expect(listAccounts).toHaveBeenCalledTimes(2)
+      expect(useStore.getState().accounts[0]?.status).toBe('ok')
+
+      // Switch back to error and test 60s interval timer.
+      useStore.setState({
+        accounts: [{ id: 1, name: 'Test', email: 'a@example.com', color: '#3b82f6', status: 'error', detail: 'eof' }],
+        accountDetail: { 1: 'eof' },
+      })
+      await vi.advanceTimersByTimeAsync(60_000)
+      expect(listAccounts).toHaveBeenCalledTimes(3)
+      expect(useStore.getState().accounts[0]?.status).toBe('ok')
+      expect(useStore.getState().accountDetail[1]).toBeUndefined()
+    } finally {
+      vi.useRealTimers()
+    }
+  })
+
+  it('is a no-op on focus, online, and 60s timer when all accounts are healthy (ok)', async () => {
+    vi.useFakeTimers()
+    try {
+      useStore.setState({
+        accounts: [{ id: 1, name: 'Test', email: 'a@example.com', color: '#3b82f6', status: 'ok' }],
+      })
+      render(<EventHarness />)
+
+      window.dispatchEvent(new Event('focus'))
+      window.dispatchEvent(new Event('online'))
+      await vi.advanceTimersByTimeAsync(120_000)
+
+      expect(listAccounts).not.toHaveBeenCalled()
+    } finally {
+      vi.useRealTimers()
+    }
+  })
+
+  it('drops stale reconcile listAccounts response superseded by a newer AccountStatus event', async () => {
+    let resolveReconcile!: (v: Array<{ id: number; name: string; email: string; color: string; status: string; detail?: string }>) => void
+    let resolveEventList!: (v: Array<{ id: number; name: string; email: string; color: string; status: string; detail?: string }>) => void
+    listAccounts
+      .mockReturnValueOnce(new Promise((r) => { resolveReconcile = r }))
+      .mockReturnValueOnce(new Promise((r) => { resolveEventList = r }))
+
+    useStore.setState({
+      accounts: [{ id: 1, name: 'Test', email: 'a@example.com', color: '#3b82f6', status: 'error', detail: 'old err' }],
+      accountDetail: { 1: 'old err' },
+    })
+    render(<EventHarness />)
+
+    // Trigger focus reconcile (seq #1) while in error.
+    window.dispatchEvent(new Event('focus'))
+    expect(listAccounts).toHaveBeenCalledTimes(1)
+
+    // Newer AccountStatus event arrives (seq #2) reporting recovery.
+    const evDone = eventHandlerRef.current!({
+      type: 'AccountStatus',
+      payload: { account_id: 1, state: 'ok' },
+    })
+    resolveEventList([{ id: 1, name: 'Test', email: 'a@example.com', color: '#3b82f6', status: 'ok' }])
+    await evDone
+
+    // Now the older focus reconcile resolves with stale error — must be ignored!
+    resolveReconcile([{ id: 1, name: 'Test', email: 'a@example.com', color: '#3b82f6', status: 'error', detail: 'old err' }])
+    await Promise.resolve()
+    await Promise.resolve()
+
+    expect(useStore.getState().accounts[0]?.status).toBe('ok')
+    expect(useStore.getState().accountDetail[1]).toBeUndefined()
+  })
+
+  it('removes focus/online listeners and clears the 60s timer on unmount', async () => {
+    vi.useFakeTimers()
+    try {
+      useStore.setState({
+        accounts: [{ id: 1, name: 'Test', email: 'a@example.com', color: '#3b82f6', status: 'error', detail: 'down' }],
+      })
+      const { unmount } = render(<EventHarness />)
+      unmount()
+
+      window.dispatchEvent(new Event('focus'))
+      window.dispatchEvent(new Event('online'))
+      await vi.advanceTimersByTimeAsync(120_000)
+
+      expect(listAccounts).not.toHaveBeenCalled()
+    } finally {
+      vi.useRealTimers()
+    }
+  })
+})

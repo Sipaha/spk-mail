@@ -12,6 +12,7 @@ func TestPaths_RespectsEnvOverride(t *testing.T) {
 	require.NoError(t, err)
 	require.Equal(t, filepath.Join("/tmp/spk-data", "spk-mail", "db.sqlite"), p.DBFile)
 	require.Equal(t, filepath.Join("/tmp/spk-data", "spk-mail", "secrets.bin"), p.SecretsFile)
+	require.Equal(t, filepath.Join("/tmp/spk-data", "spk-mail", "spk-mail.log"), p.LogFile)
 	require.Equal(t, filepath.Join("/tmp/spk-data", "spk-mail"), p.DataDir)
 }
 
@@ -23,4 +24,5 @@ func TestPaths_DefaultsWhenUnset(t *testing.T) {
 	require.Equal(t, "/home/test/.spk/spk-mail", p.DataDir)
 	require.Equal(t, "/home/test/.spk/spk-mail/db.sqlite", p.DBFile)
 	require.Equal(t, "/home/test/.spk/spk-mail/secrets.bin", p.SecretsFile)
+	require.Equal(t, "/home/test/.spk/spk-mail/spk-mail.log", p.LogFile)
 }

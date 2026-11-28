@@ -8,13 +8,13 @@ import (
 	"log/slog"
 	"net"
 	"net/http"
-	"os"
 	"path/filepath"
 	"strconv"
 	"time"
 
 	"github.com/spk/spk-mail/internal/api"
 	"github.com/spk/spk-mail/internal/api/transport"
+	"github.com/spk/spk-mail/internal/applog"
 	"github.com/spk/spk-mail/internal/clock"
 	"github.com/spk/spk-mail/internal/config"
 	"github.com/spk/spk-mail/internal/events"
@@ -32,8 +32,13 @@ func runBrowser(ctx context.Context, port int, mockIMAP bool, seedPath string, t
 	}
 
 	logBuf := testapi.NewRingBuffer(500)
-	inner := slog.NewTextHandler(os.Stderr, &slog.HandlerOptions{Level: slog.LevelInfo})
-	slog.SetDefault(slog.New(testapi.NewSlogHandler(inner, logBuf)))
+	closeLog, logErr := applog.Setup(paths.LogFile, func(inner slog.Handler) slog.Handler {
+		return testapi.NewSlogHandler(inner, logBuf)
+	})
+	defer func() { _ = closeLog() }()
+	if logErr != nil {
+		slog.Warn("file logging unavailable; logging to stderr only", "path", paths.LogFile, "err", logErr)
+	}
 
 	st, err := storage.Open(ctx, paths.DBFile)
 	if err != nil {

@@ -402,3 +402,47 @@ func TestFetchByUIDs_HalfOpenStallTimesOut(t *testing.T) {
 	require.Error(t, err)
 	require.True(t, c.IsClosed())
 }
+
+// TestDial_ConcurrentCancelRace exercises dialCtx cancellation racing with
+// imapclient.New assignment and wrap.Close() under -race.
+func TestDial_ConcurrentCancelRace(t *testing.T) {
+	srv := startLineIMAPServer(t, func(conn net.Conn, r *bufio.Reader) {
+		_, _ = fmt.Fprint(conn, "* OK [CAPABILITY IMAP4rev1] ready\r\n")
+		for {
+			tag, rest, ok := readIMAPLine(r)
+			if !ok {
+				return
+			}
+			upper := strings.ToUpper(rest)
+			if strings.HasPrefix(upper, "LOGIN ") {
+				// Pause briefly so context cancellation lands across handshake/New/Login.
+				time.Sleep(5 * time.Millisecond)
+				_, _ = fmt.Fprintf(conn, "%s OK logged in\r\n", tag)
+				continue
+			}
+			_, _ = fmt.Fprintf(conn, "%s OK done\r\n", tag)
+		}
+	})
+
+	host, port := splitHostPort(srv.addr)
+	var wg sync.WaitGroup
+	for i := 0; i < 40; i++ {
+		delay := time.Duration(i%8) * time.Millisecond
+		wg.Add(1)
+		go func(d time.Duration) {
+			defer wg.Done()
+			ctx, cancel := context.WithTimeout(context.Background(), d)
+			defer cancel()
+			c, err := Dial(ctx, DialOpts{
+				Host:     host,
+				Port:     port,
+				Username: "alice@example.com",
+				Password: "secret",
+			})
+			if err == nil && c != nil {
+				_ = c.Close()
+			}
+		}(delay)
+	}
+	wg.Wait()
+}

@@ -5,9 +5,11 @@ package main
 import (
 	"context"
 	"fmt"
+	"log/slog"
 
 	"github.com/spk/spk-mail/internal/api"
 	"github.com/spk/spk-mail/internal/appfiles"
+	"github.com/spk/spk-mail/internal/applog"
 	"github.com/spk/spk-mail/internal/config"
 	"github.com/spk/spk-mail/internal/desktop"
 	"github.com/spk/spk-mail/internal/events"
@@ -20,6 +22,12 @@ func runDesktop(ctx context.Context) error {
 	paths, err := config.Paths()
 	if err != nil {
 		return err
+	}
+
+	closeLog, logErr := applog.Setup(paths.LogFile, nil)
+	defer func() { _ = closeLog() }()
+	if logErr != nil {
+		slog.Warn("file logging unavailable; logging to stderr only", "path", paths.LogFile, "err", logErr)
 	}
 
 	st, err := storage.Open(ctx, paths.DBFile)

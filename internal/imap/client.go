@@ -38,10 +38,11 @@ type DialOpts struct {
 // Client is a thin wrapper around imapclient.Client. The rest of spk-mail
 // only sees the methods on this type and the plain Go structs it returns.
 type Client struct {
+	closeMu sync.Mutex
 	c       *imapclient.Client
 	rawConn net.Conn
+	closed  atomic.Bool
 
-	closed     atomic.Bool
 	cmdTimeout time.Duration
 
 	capsMu sync.Mutex
@@ -178,18 +179,31 @@ func Dial(ctx context.Context, opts DialOpts) (*Client, error) {
 		},
 	}
 
+	var ic *imapclient.Client
 	if opts.UseTLS {
 		tlsConn := tls.Client(conn, &tls.Config{ServerName: opts.Host})
 		if err := tlsConn.HandshakeContext(dialCtx); err != nil {
 			_ = wrap.Close()
 			return nil, err
 		}
-		wrap.c = imapclient.New(tlsConn, imapOpts)
+		ic = imapclient.New(tlsConn, imapOpts)
 	} else {
-		wrap.c = imapclient.New(conn, imapOpts)
+		ic = imapclient.New(conn, imapOpts)
 	}
 
-	if err := wrap.c.Login(opts.Username, opts.Password).Wait(); err != nil {
+	wrap.closeMu.Lock()
+	if wrap.closed.Load() {
+		wrap.closeMu.Unlock()
+		_ = ic.Close()
+		if dialErr := dialCtx.Err(); dialErr != nil {
+			return nil, fmt.Errorf("imap dial: %w", dialErr)
+		}
+		return nil, net.ErrClosed
+	}
+	wrap.c = ic
+	wrap.closeMu.Unlock()
+
+	if err := ic.Login(opts.Username, opts.Password).Wait(); err != nil {
 		_ = wrap.Close()
 		if dialErr := dialCtx.Err(); dialErr != nil {
 			return nil, fmt.Errorf("imap login: %w", dialErr)
@@ -200,18 +214,23 @@ func Dial(ctx context.Context, opts DialOpts) (*Client, error) {
 }
 
 // Close terminates the IMAP session and releases the underlying connection.
-// Safe to call multiple times or concurrently with blocked I/O.
+// Safe to call multiple times or concurrently with Dial or blocked I/O.
 func (c *Client) Close() error {
+	c.closeMu.Lock()
 	alreadyClosed := c.closed.Swap(true)
+	raw := c.rawConn
+	ic := c.c
+	c.closeMu.Unlock()
+
 	var rawErr error
-	if c.rawConn != nil {
+	if raw != nil {
 		// Force blocked TLS/TCP reads and writes to wake up immediately.
-		_ = c.rawConn.SetDeadline(time.Now())
-		rawErr = c.rawConn.Close()
+		_ = raw.SetDeadline(time.Now())
+		rawErr = raw.Close()
 	}
 	var clientErr error
-	if c.c != nil {
-		clientErr = c.c.Close()
+	if ic != nil {
+		clientErr = ic.Close()
 	}
 	if alreadyClosed {
 		return net.ErrClosed
@@ -228,11 +247,18 @@ func (c *Client) Close() error {
 // IsClosed reports whether Close was called or the underlying IMAP read loop
 // has already terminated (e.g. server BYE / TCP EOF / reset).
 func (c *Client) IsClosed() bool {
-	if c == nil || c.closed.Load() || c.c == nil {
+	if c == nil {
+		return true
+	}
+	c.closeMu.Lock()
+	closed := c.closed.Load()
+	ic := c.c
+	c.closeMu.Unlock()
+	if closed || ic == nil {
 		return true
 	}
 	select {
-	case <-c.c.Closed():
+	case <-ic.Closed():
 		return true
 	default:
 		return false

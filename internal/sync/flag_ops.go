@@ -30,9 +30,42 @@ func (w *AccountWorker) SubmitFlagOp(ctx context.Context, op flagop.Op) error {
 	return nil
 }
 
+// drainFlagIntentsOnDemand checks SQLite for due flag intents before opening
+// any IMAP connection. When due intents exist, it dials a short-lived IMAP
+// session, drains all due intents, and closes the connection immediately.
+func (w *AccountWorker) drainFlagIntentsOnDemand(ctx context.Context, acc storage.AccountRow) error {
+	pending, err := w.store.ListDueFlagIntents(ctx, w.accountID, 1)
+	if err != nil {
+		return err
+	}
+	if len(pending) == 0 {
+		detail, err := w.store.FlagIntentFailure(ctx, w.accountID)
+		if err != nil {
+			return err
+		}
+		w.setFlagError(detail)
+		return nil
+	}
+
+	pwFresh, err := w.secrets.Get(fmt.Sprintf("account:%d", acc.ID))
+	if err != nil {
+		return err
+	}
+	c, err := w.dialConfiguredClient(ctx, acc, pwFresh)
+	if err != nil {
+		return err
+	}
+	stopClose := context.AfterFunc(ctx, func() { _ = c.Close() })
+	defer func() {
+		stopClose()
+		_ = c.Close()
+	}()
+	return w.flushFlagIntents(ctx, c)
+}
+
 // flushFlagIntents sends bounded bulk STOREs, one per mailbox/epoch/flag/value.
-// Errors leave all unacknowledged intents durable and reconnect the primary
-// session through the supervisor instead of keeping a dead connection forever.
+// Errors leave all unacknowledged intents durable so the caller can retry on a
+// fresh on-demand connection with local backoff without tearing down IDLE/poll.
 func (w *AccountWorker) flushFlagIntents(ctx context.Context, c *imap.Client) error {
 	for {
 		more, err := w.flushFlagIntentBatch(ctx, c)
@@ -59,9 +92,7 @@ func (w *AccountWorker) flushFlagIntentBatch(ctx context.Context, c *imap.Client
 		if err != nil {
 			return false, err
 		}
-		if detail != w.flagError {
-			w.setFlagError(detail)
-		}
+		w.setFlagError(detail)
 		return false, nil
 	}
 	type key struct {

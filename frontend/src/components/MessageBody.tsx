@@ -44,15 +44,14 @@ const blockedImagesCSS = `img[data-spk-original-src]{display:none !important}`
 const FIT_STAGE_ATTR = 'stage'
 const FIT_CONTENT_ATTR = 'content'
 
-// fitLayoutCSS: isolates email content inside a padding-free stage/content
-// pair so fitMessageDocument can measure true natural width (without browser
-// differences around scrollWidth + right padding), widen the content container
-// for symmetric centering, and scale it down only when it genuinely overflows.
-// `display: flow-root` keeps child margins and floats inside the content box so
-// scaled height never truncates the bottom of the email.
+// fitLayoutCSS: wraps email content inside a horizontal scroll stage so wide
+// fixed-width HTML emails render at 1:1 native scale and scroll horizontally
+// when they overflow instead of clipping or zooming. `display: flow-root` keeps
+// child margins and floats inside the content box so measured iframe height
+// never truncates the bottom of the email.
 const fitLayoutCSS = `
   html{margin:0;padding:0;overflow:hidden}
-  [data-spk-fit="${FIT_STAGE_ATTR}"]{width:100%}
+  [data-spk-fit="${FIT_STAGE_ATTR}"]{width:100%;overflow-x:auto;overflow-y:hidden}
   [data-spk-fit="${FIT_CONTENT_ATTR}"]{display:flow-root;width:100%}
 `
 
@@ -65,7 +64,7 @@ const adaptedCSS = `
   :root{color-scheme:dark}
   ${fitLayoutCSS}
   html,body{background:#0b0d11 !important;color:#e6eaf2 !important}
-  body{margin:0;padding:14px 20px;box-sizing:border-box;font-family:system-ui,-apple-system,Segoe UI,Roboto,sans-serif;font-size:13px;line-height:1.55;overflow-wrap:break-word}
+  body{margin:0;padding:12px 16px;box-sizing:border-box;font-family:system-ui,-apple-system,Segoe UI,Roboto,sans-serif;font-size:13px;line-height:1.55;overflow-wrap:break-word}
   hr{border-color:#2a3342 !important}
   a,a *{color:#7e9cde !important}
   img{max-width:100%;height:auto}
@@ -116,77 +115,76 @@ function adaptDarkTheme(doc: Document) {
 const originalCSS = `
   ${fitLayoutCSS}
   html{color-scheme:light;background:#ffffff}
-  body{margin:0;padding:12px 16px;box-sizing:border-box;color-scheme:light;background:#ffffff;color:#1f2937;font-family:system-ui,-apple-system,Segoe UI,Roboto,sans-serif;font-size:13px;line-height:1.5;overflow-wrap:break-word}
+  body{margin:0;padding:12px 14px;box-sizing:border-box;color-scheme:light;background:#ffffff;color:#1f2937;font-family:system-ui,-apple-system,Segoe UI,Roboto,sans-serif;font-size:13px;line-height:1.5;overflow-wrap:break-word}
   a{color:#1d4ed8}
   img{max-width:100%;height:auto}
   ${blockedImagesCSS}
 `
 
-// fitMessageDocument fits fixed-width HTML emails (such as 600-640px centered
-// table notifications whose responsive <style> @media rules were stripped by
-// sanitization) inside the iframe's current width without clipping or off-center
-// drift. Emails that already fit stay completely unscaled (no transform, native
-// subpixel font AA). When content overflows, the content box is widened to its
-// natural width so centered tables align symmetrically inside it, then scaled
-// to fit the stage width with the stage height clamped to the scaled height.
-export function fitMessageDocument(doc: Document): { scale: number; height: number } {
+// fitMessageDocument keeps HTML emails at 1:1 native scale (never applying CSS
+// transforms) and measures the iframe's intrinsic height. When a visible
+// `overflow: hidden` wrapper clips a wider fixed-width child table (skipping
+// <=2px hidden preheaders and intentional `overflow: auto|scroll` blocks),
+// `[data-spk-fit="content"]` is widened to the clipped wrapper's true width so
+// `[data-spk-fit="stage"]` (`overflow-x: auto; overflow-y: hidden`) exposes the
+// full email via horizontal scroll instead of cutting off its right edge.
+export function fitMessageDocument(doc: Document): { height: number } {
   const body = doc.body
-  if (!body) return { scale: 1, height: 0 }
+  if (!body) return { height: 0 }
   const firstChild = body.firstElementChild as HTMLElement | null
   const stage = firstChild?.getAttribute('data-spk-fit') === FIT_STAGE_ATTR ? firstChild : null
   const stageChild = stage?.firstElementChild as HTMLElement | null
   const content = stageChild?.getAttribute('data-spk-fit') === FIT_CONTENT_ATTR ? stageChild : null
 
   if (!stage || !content) {
-    return { scale: 1, height: Math.ceil(body.scrollHeight) + 8 }
+    return { height: Math.ceil(Math.max(body.scrollHeight, body.offsetHeight)) + 8 }
   }
 
-  // Always reset prior fit styles first so wide -> narrow -> wide restores
-  // full unscaled layout cleanly and probes true natural width.
-  stage.style.height = ''
-  stage.style.overflow = ''
+  // Reset prior width override first so wide -> narrow -> wide round-trips
+  // restore natural 100% layout and re-probe true clipped widths.
   content.style.width = ''
-  content.style.transform = ''
-  content.style.transformOrigin = ''
 
   const availableWidth = stage.clientWidth
-  let scale = 1
-
   if (availableWidth > 1) {
-    let naturalWidth = content.scrollWidth
     const contentLeft = content.getBoundingClientRect().left
-    // Also detect visible wrappers whose inline `overflow: hidden` clips an
-    // even wider fixed-width table inside (skip <=2px hidden preheaders and
-    // intentional scrollable `overflow: auto|scroll` blocks).
+    let clippedWidth = 0
+    const clippedEls: Array<{ el: HTMLElement; prevClientWidth: number }> = []
     for (const el of content.querySelectorAll<HTMLElement>('[style*="overflow" i]')) {
       if (el.clientWidth <= 2 || el.clientHeight <= 2) continue
-      if (el.style.overflowX !== 'hidden' && el.style.overflow !== 'hidden') continue
+      const ox = el.style.overflowX
+      const o = el.style.overflow
+      if (ox !== 'hidden' && ox !== 'clip' && o !== 'hidden' && o !== 'clip') continue
       if (el.scrollWidth > el.clientWidth + 1) {
         const borderX = Math.max(0, el.offsetWidth - el.clientWidth)
-        const needed = el.getBoundingClientRect().left - contentLeft + el.scrollWidth + borderX
-        if (needed > naturalWidth) naturalWidth = needed
+        const needed = Math.max(0, el.getBoundingClientRect().left - contentLeft) + el.scrollWidth + borderX
+        if (needed > clippedWidth) clippedWidth = needed
+        clippedEls.push({ el, prevClientWidth: el.clientWidth })
       }
     }
 
-    if (naturalWidth > availableWidth + 1) {
-      const targetWidth = Math.ceil(naturalWidth)
+    if (clippedWidth > availableWidth + 1) {
+      let targetWidth = Math.ceil(clippedWidth)
       content.style.width = `${targetWidth}px`
 
-      // Re-check in case a content-box child (e.g. `width: 100%; padding: 20px`)
-      // expanded past `targetWidth` when the content container widened.
-      const effectiveWidth = Math.max(targetWidth, content.scrollWidth)
-      scale = availableWidth / effectiveWidth
-
-      content.style.transformOrigin = 'top left'
-      content.style.transform = `scale(${scale})`
-
-      const unscaledHeight = Math.max(content.scrollHeight, content.offsetHeight)
-      stage.style.height = `${Math.ceil(unscaledHeight * scale)}px`
-      stage.style.overflow = 'hidden'
+      // If symmetrical parent padding leaves a widened wrapper slightly short
+      // of its inner scrollWidth (and the wrapper actually grew when content
+      // widened, i.e. it isn't capped by its own smaller max-width), add the
+      // remaining deficit once so the right edge is completely unclipped.
+      let extra = 0
+      for (const { el, prevClientWidth } of clippedEls) {
+        if (el.clientWidth > prevClientWidth && el.scrollWidth > el.clientWidth + 1) {
+          const deficit = el.scrollWidth - el.clientWidth
+          if (deficit > extra) extra = deficit
+        }
+      }
+      if (extra > 0) {
+        targetWidth += Math.ceil(extra)
+        content.style.width = `${targetWidth}px`
+      }
     }
   }
 
-  return { scale, height: Math.ceil(body.scrollHeight) + 8 }
+  return { height: Math.ceil(Math.max(body.scrollHeight, body.offsetHeight)) + 8 }
 }
 
 export default function MessageBody({ msg }: { msg: MessageDTO }) {
@@ -266,17 +264,10 @@ export default function MessageBody({ msg }: { msg: MessageDTO }) {
       }
       let contentObserver: MutationObserver | null = null
       let lastWidth = f.clientWidth
-      let prevWidth = lastWidth
-      let lastResizeAt = 0
-      let lastScale = 1
-      let pendingKeepMinHeight = false
-      const measure = (keepMinHeight = false) => {
-        const fitted = fitMessageDocument(doc)
-        lastScale = fitted.scale
-        height.current = keepMinHeight ? Math.max(fitted.height, height.current) : fitted.height
+      const measure = () => {
+        const { height: nextHeight } = fitMessageDocument(doc)
+        height.current = nextHeight
         f.style.height = height.current + 'px'
-        // Discard mutations caused by fitMessageDocument's own style writes so
-        // the MutationObserver does not re-trigger another measurement pass.
         contentObserver?.takeRecords()
       }
       measure()
@@ -284,15 +275,12 @@ export default function MessageBody({ msg }: { msg: MessageDTO }) {
       // A body ResizeObserver feeds back through iframe viewport units (100vh
       // plus padding grows forever). Parent height writes cannot trigger these
       // content/resource observers; width changes still remeasure wrapped text
-      // and refit fixed-width layouts.
-      const scheduleMeasure = (keepMinHeight = false) => {
-        if (keepMinHeight) pendingKeepMinHeight = true
+      // and horizontal-scrollbar height changes.
+      const scheduleMeasure = () => {
         if (resizeFrame) return
         resizeFrame = requestAnimationFrame(() => {
-          const keep = pendingKeepMinHeight
-          pendingKeepMinHeight = false
           resizeFrame = 0
-          measure(keep)
+          measure()
         })
       }
       const onResourceEvent = () => scheduleMeasure()
@@ -301,21 +289,8 @@ export default function MessageBody({ msg }: { msg: MessageDTO }) {
       const resize = new ResizeObserver(() => {
         const nextWidth = f.clientWidth
         if (nextWidth === lastWidth) return
-        const now = Date.now()
-        // Prevent scrollbar-hysteresis oscillation on scaled emails: when a
-        // vertical scrollbar appears (<=20px width drop), a scaled email gets
-        // slightly shorter and can make the scrollbar disappear again. Keep the
-        // taller height once on that narrow bounce so layout settles immediately.
-        const scrollbarBounce =
-          lastScale < 1 &&
-          nextWidth === prevWidth &&
-          nextWidth < lastWidth &&
-          lastWidth - nextWidth <= 20 &&
-          now - lastResizeAt < 250
-        prevWidth = lastWidth
         lastWidth = nextWidth
-        lastResizeAt = now
-        scheduleMeasure(scrollbarBounce)
+        scheduleMeasure()
       })
       resize.observe(f)
       doc.addEventListener('load', onResourceEvent, true)
@@ -380,25 +355,47 @@ export default function MessageBody({ msg }: { msg: MessageDTO }) {
       // (WheelEvent identity is reliable here because each user-tick
       // produces one trusted event object that gets dispatched on each
       // target in sequence.)
+      const stage = doc.querySelector<HTMLElement>(`[data-spk-fit="${FIT_STAGE_ATTR}"]`)
       let lastWheel: WheelEvent | null = null
       const onWheel = (e: WheelEvent) => {
         if (e === lastWheel) return
         lastWheel = e
         const scroller = findScroller()
-        if (!scroller) return
-        let dx = e.deltaX, dy = e.deltaY
-        if (e.deltaMode === 1) { dx *= LINE_HEIGHT; dy *= LINE_HEIGHT }
-        else if (e.deltaMode === 2) {
-          dx *= scroller.clientWidth
-          dy *= scroller.clientHeight
+        let dx = e.deltaX
+        let dy = e.deltaY
+        if (e.shiftKey && dx === 0 && dy !== 0) {
+          dx = dy
+          dy = 0
+        }
+        if (e.deltaMode === 1) {
+          dx *= LINE_HEIGHT
+          dy *= LINE_HEIGHT
+        } else if (e.deltaMode === 2) {
+          const pageW = stage?.clientWidth || scroller?.clientWidth || f.clientWidth || 1
+          const pageH = scroller?.clientHeight || f.clientHeight || 1
+          dx *= pageW
+          dy *= pageH
         }
         // Direct scrollTop/Left assignment instead of scrollBy — WebKitGTK
         // quirk: scrollBy with behavior:'auto' occasionally no-ops on a
-        // freshly-mounted iframe. Property assignment is the older API but
-        // works uniformly across engines.
-        scroller.scrollTop += dy
-        scroller.scrollLeft += dx
-        e.preventDefault()
+        // freshly-mounted iframe. Route horizontal deltas to the overflowing
+        // stage so wide emails scroll horizontally while vertical wheel still
+        // scrolls the parent thread pane.
+        let handled = false
+        if (dx !== 0 && stage && stage.scrollWidth > stage.clientWidth) {
+          stage.scrollLeft += dx
+          handled = true
+        } else if (dx !== 0 && scroller) {
+          scroller.scrollLeft += dx
+          handled = true
+        }
+        if (dy !== 0 && scroller) {
+          scroller.scrollTop += dy
+          handled = true
+        }
+        if (handled) {
+          e.preventDefault()
+        }
       }
       // Bind wheel on THREE targets: (a) the iframe ELEMENT in the parent
       // document (capture phase — fires before the iframe consumes the
@@ -451,13 +448,13 @@ export default function MessageBody({ msg }: { msg: MessageDTO }) {
   }, [srcDoc, adapted])
 
   if (!html) {
-    return <pre className="max-w-[80ch] whitespace-pre-wrap px-5 py-4 font-mono text-[13px] leading-relaxed text-fg">{msg.body_text}</pre>
+    return <pre className="w-full whitespace-pre-wrap px-5 py-4 font-mono text-[13px] leading-relaxed text-fg">{msg.body_text}</pre>
   }
 
   const wrapperBg = adapted ? 'bg-ink-950' : 'bg-white'
 
   return (
-    <div className="px-5 py-3">
+    <div className={adapted ? 'py-2' : 'px-2 py-2'}>
       <div className={`relative min-h-10 rounded-md overflow-hidden ${wrapperBg}`}>
         {/* Floating controls in the top-right corner of the body card —
             keeps the chrome out of the message header but right at hand

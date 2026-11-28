@@ -20,6 +20,7 @@ import (
 	"github.com/emersion/go-imap/v2/imapserver"
 	"github.com/emersion/go-imap/v2/imapserver/imapmemserver"
 	"github.com/spk/spk-mail/internal/events"
+	"github.com/spk/spk-mail/internal/flagop"
 	"github.com/spk/spk-mail/internal/imap"
 	"github.com/spk/spk-mail/internal/secrets"
 	"github.com/spk/spk-mail/internal/storage"
@@ -28,15 +29,46 @@ import (
 
 type synthSess struct {
 	imapserver.Session
-	conn    *imapserver.Conn
-	srv     *synthIMAPServer
-	mailbox string
+	conn       *imapserver.Conn
+	srv        *synthIMAPServer
+	mailbox    string
+	idledOnce  bool
+}
+
+func (s *synthSess) Close() error {
+	s.srv.activeConns.Add(-1)
+	return s.Session.Close()
+}
+
+func (s *synthSess) List(w *imapserver.ListWriter, ref string, patterns []string, opts *proto.ListOptions) error {
+	s.srv.listCalls.Add(1)
+	if s.srv.listErr.Load() {
+		_ = s.conn.NetConn().Close()
+		return net.ErrClosed
+	}
+	return s.Session.List(w, ref, patterns, opts)
 }
 
 func (s *synthSess) Select(mailbox string, opts *proto.SelectOptions) (*proto.SelectData, error) {
+	s.srv.mu.Lock()
+	if s.srv.selectCounts == nil {
+		s.srv.selectCounts = map[string]int{}
+	}
+	s.srv.selectCounts[mailbox]++
+	dropFolder := s.srv.dropSelectFolder
+	s.srv.mu.Unlock()
+
 	if s.srv.shouldStall() {
 		time.Sleep(5 * time.Second)
 		return nil, context.DeadlineExceeded
+	}
+	if dropFolder != "" && strings.EqualFold(mailbox, dropFolder) {
+		_ = s.conn.NetConn().Close()
+		return nil, net.ErrClosed
+	}
+	if s.srv.dropTrash.Load() && (strings.EqualFold(mailbox, "Trash") || strings.EqualFold(mailbox, "Spam")) {
+		_ = s.conn.NetConn().Close()
+		return nil, net.ErrClosed
 	}
 	if s.srv.rejectINBOX.Load() && strings.EqualFold(mailbox, "INBOX") {
 		return nil, &proto.Error{Type: proto.StatusResponseTypeNo, Text: "INBOX temporarily unavailable"}
@@ -46,6 +78,14 @@ func (s *synthSess) Select(mailbox string, opts *proto.SelectOptions) (*proto.Se
 	}
 	s.mailbox = mailbox
 	return s.Session.Select(mailbox, opts)
+}
+
+func (s *synthSess) Store(w *imapserver.FetchWriter, numSet proto.NumSet, flags *proto.StoreFlags, opts *proto.StoreOptions) error {
+	if s.srv.dropOnStore.Load() {
+		_ = s.conn.NetConn().Close()
+		return net.ErrClosed
+	}
+	return s.Session.Store(w, numSet, flags, opts)
 }
 
 func (s *synthSess) Fetch(w *imapserver.FetchWriter, numSet proto.NumSet, opts *proto.FetchOptions) error {
@@ -74,6 +114,10 @@ func (s *synthSess) Idle(w *imapserver.UpdateWriter, stop <-chan struct{}) error
 	s.srv.mu.Lock()
 	s.srv.idleConns = append(s.srv.idleConns, s.conn.NetConn())
 	s.srv.mu.Unlock()
+	if !s.idledOnce {
+		s.idledOnce = true
+		s.srv.idleSessionCount.Add(1)
+	}
 	s.srv.idleCount.Add(1)
 	return s.Session.Idle(w, stop)
 }
@@ -85,9 +129,15 @@ type synthIMAPServer struct {
 	ln   net.Listener
 	addr string
 
-	mu        stdsync.Mutex
-	idleConns []net.Conn
-	idleCount atomic.Int64
+	mu               stdsync.Mutex
+	idleConns        []net.Conn
+	selectCounts     map[string]int
+	dropSelectFolder string
+	idleCount        atomic.Int64
+	idleSessionCount atomic.Int64
+	totalDials       atomic.Int64
+	activeConns      atomic.Int64
+	listCalls        atomic.Int64
 
 	rejectINBOX         atomic.Bool
 	rejectRestricted    atomic.Bool
@@ -95,7 +145,22 @@ type synthIMAPServer struct {
 	dropNextIDLE        atomic.Bool
 	suppressIDLEUpdates atomic.Bool
 	stallSelect         atomic.Bool
+	dropOnStore         atomic.Bool
+	dropTrash           atomic.Bool
+	listErr             atomic.Bool
 	fetchDelayNs        atomic.Int64
+}
+
+func (s *synthIMAPServer) selectCount(mailbox string) int {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.selectCounts[mailbox]
+}
+
+func (s *synthIMAPServer) setDropSelectFolder(mailbox string) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.dropSelectFolder = mailbox
 }
 
 func (s *synthIMAPServer) shouldStall() bool {
@@ -124,6 +189,8 @@ func startSynthIMAPServer(t *testing.T, email, password string) *synthIMAPServer
 		InsecureAuth: true,
 		Caps:         proto.CapSet{proto.CapIMAP4rev1: {}},
 		NewSession: func(c *imapserver.Conn) (imapserver.Session, *imapserver.GreetingData, error) {
+			s.totalDials.Add(1)
+			s.activeConns.Add(1)
 			return &synthSess{Session: mem.NewSession(), conn: c, srv: s}, &imapserver.GreetingData{}, nil
 		},
 	})
@@ -828,4 +895,483 @@ func TestSyncRecovery_UIDValidityEmptyResetAndPollDiscovery(t *testing.T) {
 	require.NoError(t, err)
 	require.Len(t, threads, 1)
 	require.Equal(t, "new project", threads[0].SubjectNorm)
+}
+
+func serverMessageFlags(t *testing.T, addr, email, password, folder string, uid uint32) []proto.Flag {
+	t.Helper()
+	c, err := imapclient.DialInsecure(addr, nil)
+	require.NoError(t, err)
+	defer c.Close()
+	require.NoError(t, c.Login(email, password).Wait())
+	_, err = c.Select(folder, nil).Wait()
+	require.NoError(t, err)
+	ms, err := c.Fetch(proto.UIDSetNum(proto.UID(uid)), &proto.FetchOptions{Flags: true}).Collect()
+	require.NoError(t, err)
+	require.Len(t, ms, 1)
+	return ms[0].Flags
+}
+
+func TestSyncRecovery_BootstrapClosesAndNoIdleFlagConnection(t *testing.T) {
+	const email, pass = "alice@example.com", "secret"
+	srv := startSynthIMAPServer(t, email, pass)
+	require.NoError(t, srv.user.Create("Archive", nil))
+	uid1 := appendSynthMsg(t, srv.user, "INBOX", "Sender <s@example.test>", "Inbox msg", "in-1@example.test", "hello")
+	appendSynthMsg(t, srv.user, "Archive", "Sender <s@example.test>", "Archive msg", "ar-1@example.test", "archived")
+
+	st, sec, em, writer, tracker, accID := setupWorkerHarness(t, srv.addr, email, pass)
+	ctx, cancel := context.WithCancel(context.Background())
+	t.Cleanup(cancel)
+	go writer.Run(ctx)
+
+	w := NewAccountWorker(accID, st, sec, writer, em)
+	w.status = tracker
+	w.flagPollInterval = 25 * time.Millisecond
+	w.pollInterval = 10 * time.Second
+	go w.Run(ctx)
+
+	require.Eventually(t, func() bool {
+		stVal, ok := tracker.get(accID)
+		threads, _ := st.ListThreadsRecent(context.Background(), 10, 0)
+		return ok && stVal.State == "ok" && len(threads) == 2 && srv.idleCount.Load() == 1 && srv.activeConns.Load() == 1
+	}, 5*time.Second, 20*time.Millisecond, "bootstrap connection must close after secondary sync leaving only INBOX IDLE open")
+
+	// With no due flag intents, repeated flag poll ticks must not open any IMAP connection.
+	dialsBefore := srv.totalDials.Load()
+	time.Sleep(150 * time.Millisecond)
+	require.Equal(t, dialsBefore, srv.totalDials.Load(), "flag loop must not dial IMAP when no flag intents are due")
+	require.Equal(t, int64(1), srv.activeConns.Load())
+
+	// Enqueue a flag intent: must dial on demand, replay, and close the connection immediately.
+	var msgID int64
+	require.NoError(t, st.DB().QueryRowContext(ctx,
+		`SELECT m.id FROM messages m JOIN folders f ON f.id = m.folder_id WHERE f.name = 'INBOX' AND m.uid = ? LIMIT 1`,
+		uid1,
+	).Scan(&msgID))
+	_, err := st.MarkMessagesRead(ctx, []int64{msgID})
+	require.NoError(t, err)
+	require.NoError(t, w.SubmitFlagOp(ctx, flagop.Op{AccountID: accID, UIDs: []int64{int64(uid1)}}))
+
+	require.Eventually(t, func() bool {
+		pending, _ := st.ListFlagIntents(context.Background(), accID, 10)
+		return len(pending) == 0 && srv.activeConns.Load() == 1
+	}, 3*time.Second, 20*time.Millisecond, "on-demand flag connection must drain intents and close immediately")
+	require.Greater(t, srv.totalDials.Load(), dialsBefore)
+	require.Contains(t, serverMessageFlags(t, srv.addr, email, pass, "INBOX", uid1), proto.FlagSeen)
+}
+
+func TestSyncRecovery_FlagTransportFailureRetriesLocallyWithoutRestartingIDLE(t *testing.T) {
+	const email, pass = "alice@example.com", "secret"
+	srv := startSynthIMAPServer(t, email, pass)
+	uid1 := appendSynthMsg(t, srv.user, "INBOX", "Sender <s@example.test>", "First", "f1@example.test", "one")
+
+	st, sec, em, writer, tracker, accID := setupWorkerHarness(t, srv.addr, email, pass)
+	ctx, cancel := context.WithCancel(context.Background())
+	t.Cleanup(cancel)
+	go writer.Run(ctx)
+
+	w := NewAccountWorker(accID, st, sec, writer, em)
+	w.status = tracker
+	w.flagPollInterval = 20 * time.Millisecond
+	w.flagRetryDelays = []time.Duration{40 * time.Millisecond, 80 * time.Millisecond}
+	w.pollInterval = 10 * time.Second
+	go w.Run(ctx)
+
+	require.Eventually(t, func() bool {
+		stVal, ok := tracker.get(accID)
+		threads, _ := st.ListThreadsRecent(context.Background(), 10, 0)
+		return ok && stVal.State == "ok" && len(threads) == 1 && srv.idleCount.Load() == 1
+	}, 5*time.Second, 20*time.Millisecond)
+
+	// Break STORE transport and submit a flag mutation.
+	srv.dropOnStore.Store(true)
+	var msgID int64
+	require.NoError(t, st.DB().QueryRowContext(ctx, `SELECT id FROM messages WHERE uid = ? LIMIT 1`, uid1).Scan(&msgID))
+	_, err := st.MarkMessagesRead(ctx, []int64{msgID})
+	require.NoError(t, err)
+	require.NoError(t, w.SubmitFlagOp(ctx, flagop.Op{AccountID: accID, UIDs: []int64{int64(uid1)}}))
+
+	require.Eventually(t, func() bool {
+		stVal, ok := tracker.get(accID)
+		return ok && stVal.State == "error" && stVal.Detail != ""
+	}, 3*time.Second, 20*time.Millisecond, "flag transport failure must surface error status")
+
+	// IDLE session must remain uninterrupted and continue delivering new mail during flag outage.
+	require.Equal(t, int64(1), srv.idleSessionCount.Load(), "flag transport failure must NOT restart INBOX IDLE")
+	appendSynthMsg(t, srv.user, "INBOX", "Sender <s@example.test>", "Arrived during flag outage", "f2@example.test", "two")
+	require.Eventually(t, func() bool {
+		threads, _ := st.ListThreadsRecent(context.Background(), 10, 0)
+		return len(threads) == 2
+	}, 3*time.Second, 20*time.Millisecond, "INBOX IDLE must deliver new mail while flag replay is retrying")
+	require.Equal(t, int64(1), srv.idleSessionCount.Load(), "IDLE session count must stay unchanged")
+
+	// Restore STORE transport: flag intent replays, status returns to ok, IDLE still untouched.
+	srv.dropOnStore.Store(false)
+	require.Eventually(t, func() bool {
+		stVal, ok := tracker.get(accID)
+		pending, _ := st.ListFlagIntents(context.Background(), accID, 10)
+		return ok && stVal.State == "ok" && len(pending) == 0
+	}, 3*time.Second, 20*time.Millisecond)
+	require.Equal(t, int64(1), srv.idleSessionCount.Load())
+	require.Contains(t, serverMessageFlags(t, srv.addr, email, pass, "INBOX", uid1), proto.FlagSeen)
+}
+
+func TestSyncRecovery_SecondaryBootstrapTrashFailureRecoversWithoutKillingIDLE(t *testing.T) {
+	const email, pass = "alice@example.com", "secret"
+	srv := startSynthIMAPServer(t, email, pass)
+	require.NoError(t, srv.user.Create("Trash", &proto.CreateOptions{SpecialUse: []proto.MailboxAttr{proto.MailboxAttrTrash}}))
+	require.NoError(t, srv.user.Create("Spam", &proto.CreateOptions{SpecialUse: []proto.MailboxAttr{proto.MailboxAttrJunk}}))
+	appendSynthMsg(t, srv.user, "INBOX", "Sender <s@example.test>", "Inbox seed", "in-seed@example.test", "inbox")
+	appendSynthMsg(t, srv.user, "Trash", "Sender <s@example.test>", "Trashed mail", "tr-1@example.test", "trash body")
+	appendSynthMsg(t, srv.user, "Spam", "Sender <s@example.test>", "Spam mail", "sp-1@example.test", "spam body")
+
+	// Fail Trash/Spam SELECT during bootstrap with a transport drop.
+	srv.dropTrash.Store(true)
+
+	st, sec, em, writer, tracker, accID := setupWorkerHarness(t, srv.addr, email, pass)
+	ctx, cancel := context.WithCancel(context.Background())
+	t.Cleanup(cancel)
+	go writer.Run(ctx)
+
+	w := NewAccountWorker(accID, st, sec, writer, em)
+	w.status = tracker
+	w.secondaryRetryDelays = []time.Duration{40 * time.Millisecond, 80 * time.Millisecond}
+	w.pollInterval = 100 * time.Millisecond
+	go w.Run(ctx)
+
+	// INBOX IDLE must start immediately, while secondaryErr keeps account in "error" even if poll runs.
+	require.Eventually(t, func() bool {
+		stVal, ok := tracker.get(accID)
+		return ok && stVal.State == "error" && srv.idleSessionCount.Load() == 1
+	}, 5*time.Second, 20*time.Millisecond)
+
+	// Live INBOX delivery must keep working on the original IDLE session.
+	appendSynthMsg(t, srv.user, "INBOX", "Sender <s@example.test>", "Live while trash failing", "in-live@example.test", "live")
+	require.Eventually(t, func() bool {
+		threads, _ := st.ListThreadsRecent(context.Background(), 20, 0)
+		for _, th := range threads {
+			if th.SubjectNorm == "live while trash failing" {
+				return true
+			}
+		}
+		return false
+	}, 3*time.Second, 20*time.Millisecond)
+	require.Equal(t, int64(1), srv.idleSessionCount.Load(), "secondary bootstrap failure must not restart INBOX IDLE")
+
+	// Even if periodic poll runs and succeeds on other folders, status stays error until Trash/Spam actually sync.
+	w.setPollState("ok", "")
+	stVal, _ := tracker.get(accID)
+	require.Equal(t, "error", stVal.State, "secondaryErr must remain independent of pollState")
+
+	// Heal Trash/Spam: retry loop must sync both folders and only then clear status to "ok".
+	srv.dropTrash.Store(false)
+	require.Eventually(t, func() bool {
+		stVal, ok := tracker.get(accID)
+		threads, _ := st.ListThreadsRecent(context.Background(), 20, 0)
+		var sawTrash, sawSpam bool
+		for _, th := range threads {
+			if th.SubjectNorm == "trashed mail" {
+				sawTrash = true
+			}
+			if th.SubjectNorm == "spam mail" {
+				sawSpam = true
+			}
+		}
+		return ok && stVal.State == "ok" && sawTrash && sawSpam
+	}, 5*time.Second, 25*time.Millisecond, "Trash and Spam must sync via retry loop before account returns to ok")
+	require.Equal(t, int64(1), srv.idleSessionCount.Load())
+}
+
+func TestSyncRecovery_RunOnceTeardownWaitsAndCancelledPollDoesNotOverwriteStatus(t *testing.T) {
+	const email, pass = "alice@example.com", "secret"
+	srv := startSynthIMAPServer(t, email, pass)
+	require.NoError(t, srv.user.Create("Archive", nil))
+	appendSynthMsg(t, srv.user, "INBOX", "Sender <s@example.test>", "Seed", "td-1@example.test", "hi")
+
+	st, sec, em, writer, tracker, accID := setupWorkerHarness(t, srv.addr, email, pass)
+	writerCtx, stopWriter := context.WithCancel(context.Background())
+	t.Cleanup(stopWriter)
+	go writer.Run(writerCtx)
+
+	w := NewAccountWorker(accID, st, sec, writer, em)
+	w.status = tracker
+	w.pollInterval = 40 * time.Millisecond
+
+	runCtx, cancelRun := context.WithCancel(context.Background())
+	done := make(chan error, 1)
+	go func() { done <- w.runOnce(runCtx) }()
+
+	require.Eventually(t, func() bool {
+		stVal, ok := tracker.get(accID)
+		return ok && stVal.State == "ok" && srv.idleCount.Load() == 1
+	}, 5*time.Second, 20*time.Millisecond)
+
+	cancelRun()
+	select {
+	case err := <-done:
+		require.NoError(t, err)
+	case <-time.After(3 * time.Second):
+		t.Fatal("runOnce did not return promptly after cancellation")
+	}
+
+	// All child goroutines (runIDLE, runPollLoop) exited before runOnce returned, so zero sessions remain.
+	require.Eventually(t, func() bool {
+		return srv.activeConns.Load() == 0
+	}, 2*time.Second, 20*time.Millisecond, "all child IMAP sessions must be torn down when runOnce returns")
+
+	// Cancelled poll tick must not overwrite a newer "connecting" status.
+	accRow, err := st.GetAccount(context.Background(), accID)
+	require.NoError(t, err)
+	w.setStatus("connecting", "")
+
+	cancelledCtx, cancelTick := context.WithCancel(context.Background())
+	cancelTick()
+	targets := []folderTarget{{Name: "Archive", Role: ""}}
+	w.runPollTick(cancelledCtx, accRow, &targets, func(folderTarget) bool { return false }, false)
+
+	stVal, ok := tracker.get(accID)
+	require.True(t, ok)
+	require.Equal(t, "connecting", stVal.State, "cancelled poll tick must not overwrite status")
+}
+
+func TestSyncRecovery_PollRetriesEmptyDiscoveryAndBreaksOnClosedConn(t *testing.T) {
+	t.Run("retries folder discovery on next tick when targets is empty", func(t *testing.T) {
+		const email, pass = "alice@example.com", "secret"
+		srv := startSynthIMAPServer(t, email, pass)
+		st, sec, em, writer, tracker, accID := setupWorkerHarness(t, srv.addr, email, pass)
+		ctx, cancel := context.WithCancel(context.Background())
+		t.Cleanup(cancel)
+		go writer.Run(ctx)
+
+		accRow, err := st.GetAccount(ctx, accID)
+		require.NoError(t, err)
+
+		srv.listErr.Store(true)
+		w := NewAccountWorker(accID, st, sec, writer, em)
+		w.status = tracker
+		w.pollInterval = 15 * time.Millisecond
+
+		loopCtx, stopLoop := context.WithCancel(ctx)
+		loopDone := make(chan struct{})
+		go func() {
+			defer close(loopDone)
+			w.runPollLoop(loopCtx, accRow, nil, nil)
+		}()
+		t.Cleanup(func() {
+			stopLoop()
+			<-loopDone
+		})
+
+		// Wait for tick 10 to attempt discovery and fail.
+		require.Eventually(t, func() bool {
+			return srv.listCalls.Load() >= 1
+		}, 3*time.Second, 15*time.Millisecond)
+
+		// Heal ListFolders and create a new folder; next tick must retry immediately (not wait 9 ticks).
+		require.NoError(t, srv.user.Create("Projects", nil))
+		appendSynthMsg(t, srv.user, "Projects", "PM <pm@example.test>", "Retry discovered", "rd-1@example.test", "body")
+		callsBeforeHeal := srv.listCalls.Load()
+		srv.listErr.Store(false)
+
+		start := time.Now()
+		require.Eventually(t, func() bool {
+			threads, _ := st.ListThreadsRecent(context.Background(), 10, 0)
+			stVal, _ := tracker.get(accID)
+			return len(threads) == 1 && stVal.State == "ok" && srv.listCalls.Load() > callsBeforeHeal
+		}, 1*time.Second, 15*time.Millisecond, "failed empty-targets discovery must retry on the next tick")
+		require.Less(t, time.Since(start), 500*time.Millisecond)
+	})
+
+	t.Run("breaks folder loop immediately when connection closes mid-tick", func(t *testing.T) {
+		const email, pass = "alice@example.com", "secret"
+		srv := startSynthIMAPServer(t, email, pass)
+		require.NoError(t, srv.user.Create("FolderA", nil))
+		require.NoError(t, srv.user.Create("FolderB", nil))
+
+		st, sec, em, writer, tracker, accID := setupWorkerHarness(t, srv.addr, email, pass)
+		ctx, cancel := context.WithCancel(context.Background())
+		t.Cleanup(cancel)
+		go writer.Run(ctx)
+
+		_, err := st.UpsertFolder(ctx, storage.FolderRow{AccountID: accID, Name: "FolderA", Delimiter: "/"})
+		require.NoError(t, err)
+		_, err = st.UpsertFolder(ctx, storage.FolderRow{AccountID: accID, Name: "FolderB", Delimiter: "/"})
+		require.NoError(t, err)
+
+		accRow, err := st.GetAccount(ctx, accID)
+		require.NoError(t, err)
+
+		srv.setDropSelectFolder("FolderA")
+		w := NewAccountWorker(accID, st, sec, writer, em)
+		w.status = tracker
+		targets := []folderTarget{
+			{Name: "FolderA", Role: ""},
+			{Name: "FolderB", Role: ""},
+		}
+		w.runPollTick(ctx, accRow, &targets, func(folderTarget) bool { return false }, false)
+
+		require.Equal(t, 1, srv.selectCount("FolderA"))
+		require.Equal(t, 0, srv.selectCount("FolderB"), "poll tick must abort remaining folders once connection is closed")
+		stVal, ok := tracker.get(accID)
+		require.True(t, ok)
+		require.Equal(t, "error", stVal.State)
+	})
+}
+
+func TestSyncRecovery_WaitWithWakeDetectionAndSuperviseCap(t *testing.T) {
+	t.Run("waitWithWakeDetection detects wall-clock jump across suspend and handles normal ticks", func(t *testing.T) {
+		var mu stdsync.Mutex
+		now := time.Date(2026, 11, 28, 12, 0, 0, 0, time.UTC)
+		var ticks int
+		clk := &waitClock{
+			now: func() time.Time {
+				mu.Lock()
+				defer mu.Unlock()
+				return now
+			},
+			newTimer: func(d time.Duration) (<-chan time.Time, func()) {
+				mu.Lock()
+				ticks++
+				now = now.Add(d)
+				tVal := now
+				mu.Unlock()
+				ch := make(chan time.Time, 1)
+				ch <- tVal
+				return ch, func() {}
+			},
+			checkInterval: 5 * time.Second,
+			jumpThreshold: 15 * time.Second,
+		}
+
+		// Normal 30s wait: 6 ticks of 5s, woke=false.
+		woke, cancelled := waitWithWakeDetection(context.Background(), 30*time.Second, clk)
+		require.False(t, cancelled)
+		require.False(t, woke)
+		require.Equal(t, 6, ticks)
+
+		// Suspend jump during 60s wait: on tick 2 wall clock leaps +2m -> wakes immediately.
+		ticks = 0
+		clk.newTimer = func(d time.Duration) (<-chan time.Time, func()) {
+			mu.Lock()
+			ticks++
+			if ticks == 2 {
+				now = now.Add(d + 2*time.Minute)
+			} else {
+				now = now.Add(d)
+			}
+			tVal := now
+			mu.Unlock()
+			ch := make(chan time.Time, 1)
+			ch <- tVal
+			return ch, func() {}
+		}
+		woke, cancelled = waitWithWakeDetection(context.Background(), 60*time.Second, clk)
+		require.False(t, cancelled)
+		require.True(t, woke, "wall-clock jump > 15s beyond step must wake immediately")
+		require.Equal(t, 2, ticks, "must return right after detecting wall-clock jump instead of finishing all 12 ticks")
+	})
+
+	t.Run("supervise caps backoff at 60s and resets attempt to 0 on wall-clock wake", func(t *testing.T) {
+		fx := setupMockAccount(t, "alice@example.com", "secret")
+		em := events.NewEmitter()
+		e := NewEngine(fx.Store, fx.Secrets, em)
+
+		var mu stdsync.Mutex
+		now := time.Date(2026, 11, 28, 12, 0, 0, 0, time.UTC)
+		var observedWaits []time.Duration
+		var currentWait time.Duration
+		var runs atomic.Int32
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+
+		e.waitClk = &waitClock{
+			now: func() time.Time {
+				mu.Lock()
+				defer mu.Unlock()
+				return now
+			},
+			newTimer: func(d time.Duration) (<-chan time.Time, func()) {
+				mu.Lock()
+				currentWait += d
+				// Inject a wake-from-sleep jump during the 7th backoff (second 60s wait).
+				if len(observedWaits) == 6 {
+					now = now.Add(d + 2*time.Minute)
+				} else {
+					now = now.Add(d)
+				}
+				tVal := now
+				mu.Unlock()
+				ch := make(chan time.Time, 1)
+				ch <- tVal
+				return ch, func() {}
+			},
+			checkInterval: 5 * time.Second,
+			jumpThreshold: 15 * time.Second,
+		}
+
+		e.runWorker = func(_ *AccountWorker, _ context.Context) {
+			n := runs.Add(1)
+			mu.Lock()
+			if n > 1 {
+				observedWaits = append(observedWaits, currentWait)
+				currentWait = 0
+			}
+			mu.Unlock()
+			if n >= 9 {
+				cancel()
+			}
+		}
+
+		w := NewAccountWorker(fx.AccID, fx.Store, fx.Secrets, nil, em)
+		e.mu.Lock()
+		e.workers[fx.AccID] = w
+		e.mu.Unlock()
+
+		e.supervise(ctx, fx.AccID, w)
+
+		mu.Lock()
+		got := append([]time.Duration(nil), observedWaits...)
+		mu.Unlock()
+		// Expected waits:
+		// 1s, 2s, 5s, 15s, 30s, 60s (cap!), then 5s (early wake on 2nd 60s wait resets attempt=0), then 1s!
+		require.Equal(t, []time.Duration{
+			1 * time.Second,
+			2 * time.Second,
+			5 * time.Second,
+			15 * time.Second,
+			30 * time.Second,
+			60 * time.Second,
+			5 * time.Second,
+			1 * time.Second,
+		}, got)
+	})
+}
+
+// TestSyncRecovery_BootstrapCancellationRace exercises cancelling runOnce
+// concurrently during bootstrap LIST/closeBootstrap under -race so a running
+// context.AfterFunc callback cannot race with or observe a nil bootstrapClient.
+func TestSyncRecovery_BootstrapCancellationRace(t *testing.T) {
+	const email, pass = "bootstrap-cancel@example.test", "secret"
+	srv := startSynthIMAPServer(t, email, pass)
+	st, sec, em, writer, tracker, accID := setupWorkerHarness(t, srv.addr, email, pass)
+
+	w := NewAccountWorker(accID, st, sec, writer, em)
+	w.status = tracker
+
+	for i := 0; i < 150; i++ {
+		before := srv.listCalls.Load()
+		ctx, cancel := context.WithCancel(context.Background())
+		done := make(chan error, 1)
+		go func() { done <- w.runOnce(ctx) }()
+
+		deadline := time.Now().Add(time.Second)
+		for srv.listCalls.Load() == before && time.Now().Before(deadline) {
+			time.Sleep(20 * time.Microsecond)
+		}
+		cancel()
+		select {
+		case <-done:
+		case <-time.After(2 * time.Second):
+			t.Fatalf("iteration %d: runOnce blocked on bootstrap cancellation", i)
+		}
+	}
 }

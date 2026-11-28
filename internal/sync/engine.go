@@ -47,6 +47,10 @@ type Engine struct {
 	// Tests substitute a stub here — per-Engine rather than a package global, so
 	// parallel tests can't race each other through it.
 	runWorker func(*AccountWorker, context.Context)
+
+	// waitClk optionally overrides wall-clock / timer behaviour in supervise
+	// (and newly constructed workers) for deterministic wake-from-sleep tests.
+	waitClk *waitClock
 }
 
 // NewEngine constructs an Engine. It performs no I/O.
@@ -200,6 +204,7 @@ func (e *Engine) StartAccount(parent context.Context, id int64) {
 	ctx, cancel := context.WithCancel(base)
 	w := NewAccountWorker(id, e.store, e.secrets, e.writer, e.em)
 	w.status = e.status
+	w.waitClk = e.waitClk
 	e.workers[id] = w
 	e.cancels[id] = cancel
 	e.wg.Add(1)
@@ -275,18 +280,17 @@ func (e *Engine) WorkerFor(id int64) *AccountWorker {
 	return e.workers[id]
 }
 
+var superviseDelays = []time.Duration{
+	1 * time.Second, 2 * time.Second, 5 * time.Second,
+	15 * time.Second, 30 * time.Second, 60 * time.Second,
+}
+
 // supervise runs an AccountWorker, recovering from panics and restarting it
-// with exponential backoff until ctx is cancelled. The attempt counter is
-// reset to 0 once a worker has been healthy for ≥ the longest delay
-// (5 min); a transient daytime outage that bounces the worker 6+ times
-// then heals would otherwise leave the next failure pinned at the 300s tier
-// for the rest of the process lifetime.
+// with exponential backoff (capped at 60s) until ctx is cancelled. The attempt
+// counter is reset to 0 once a worker has been healthy for >= the longest delay
+// (60s) or when a wall-clock jump indicates the system woke from sleep.
 func (e *Engine) supervise(ctx context.Context, id int64, w *AccountWorker) {
-	delays := []time.Duration{
-		1 * time.Second, 2 * time.Second, 5 * time.Second,
-		15 * time.Second, 60 * time.Second, 300 * time.Second,
-	}
-	const healthyThreshold = 5 * time.Minute
+	const healthyThreshold = 60 * time.Second
 	attempt := 0
 	for {
 		runCtx, cancel := context.WithCancel(ctx)
@@ -323,13 +327,16 @@ func (e *Engine) supervise(ctx context.Context, id int64, w *AccountWorker) {
 		if e.WorkerFor(id) != w {
 			return
 		}
-		d := delays[min(attempt, len(delays)-1)]
+		d := superviseDelays[min(attempt, len(superviseDelays)-1)]
 		attempt++
 		slog.Info("restart account worker", "id", id, "in", d)
-		select {
-		case <-ctx.Done():
+		woke, cancelled := waitWithWakeDetection(ctx, d, e.waitClk)
+		if cancelled {
 			return
-		case <-time.After(d):
+		}
+		if woke {
+			slog.Info("account worker supervise: wake from sleep detected, resetting backoff", "account_id", id)
+			attempt = 0
 		}
 	}
 }
