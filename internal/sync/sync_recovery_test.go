@@ -29,10 +29,22 @@ import (
 
 type synthSess struct {
 	imapserver.Session
-	conn       *imapserver.Conn
-	srv        *synthIMAPServer
-	mailbox    string
-	idledOnce  bool
+	conn      *imapserver.Conn
+	srv       *synthIMAPServer
+	mailbox   string
+	idledOnce bool
+}
+
+func (s *synthSess) Login(username, password string) error {
+	s.srv.mu.Lock()
+	hook := s.srv.loginHook
+	s.srv.mu.Unlock()
+	if hook != nil {
+		if err := hook(s, username, password); err != nil {
+			return err
+		}
+	}
+	return s.Session.Login(username, password)
 }
 
 func (s *synthSess) Close() error {
@@ -56,8 +68,14 @@ func (s *synthSess) Select(mailbox string, opts *proto.SelectOptions) (*proto.Se
 	}
 	s.srv.selectCounts[mailbox]++
 	dropFolder := s.srv.dropSelectFolder
+	selectHook := s.srv.selectHook
 	s.srv.mu.Unlock()
 
+	if selectHook != nil {
+		if err := selectHook(s, mailbox); err != nil {
+			return nil, err
+		}
+	}
 	if s.srv.shouldStall() {
 		time.Sleep(5 * time.Second)
 		return nil, context.DeadlineExceeded
@@ -81,6 +99,14 @@ func (s *synthSess) Select(mailbox string, opts *proto.SelectOptions) (*proto.Se
 }
 
 func (s *synthSess) Store(w *imapserver.FetchWriter, numSet proto.NumSet, flags *proto.StoreFlags, opts *proto.StoreOptions) error {
+	s.srv.mu.Lock()
+	storeHook := s.srv.storeHook
+	s.srv.mu.Unlock()
+	if storeHook != nil {
+		if err := storeHook(s, s.mailbox); err != nil {
+			return err
+		}
+	}
 	if s.srv.dropOnStore.Load() {
 		_ = s.conn.NetConn().Close()
 		return net.ErrClosed
@@ -99,6 +125,14 @@ func (s *synthSess) Fetch(w *imapserver.FetchWriter, numSet proto.NumSet, opts *
 }
 
 func (s *synthSess) Idle(w *imapserver.UpdateWriter, stop <-chan struct{}) error {
+	s.srv.mu.Lock()
+	idleHook := s.srv.idleHook
+	s.srv.mu.Unlock()
+	if idleHook != nil {
+		if err := idleHook(s); err != nil {
+			return err
+		}
+	}
 	if s.srv.rejectIDLE.Load() {
 		return &proto.Error{Type: proto.StatusResponseTypeNo, Text: "IDLE disabled"}
 	}
@@ -133,6 +167,10 @@ type synthIMAPServer struct {
 	idleConns        []net.Conn
 	selectCounts     map[string]int
 	dropSelectFolder string
+	loginHook        func(s *synthSess, username, password string) error
+	selectHook       func(s *synthSess, mailbox string) error
+	storeHook        func(s *synthSess, mailbox string) error
+	idleHook         func(s *synthSess) error
 	idleCount        atomic.Int64
 	idleSessionCount atomic.Int64
 	totalDials       atomic.Int64
@@ -149,6 +187,30 @@ type synthIMAPServer struct {
 	dropTrash           atomic.Bool
 	listErr             atomic.Bool
 	fetchDelayNs        atomic.Int64
+}
+
+func (s *synthIMAPServer) setLoginHook(fn func(s *synthSess, username, password string) error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.loginHook = fn
+}
+
+func (s *synthIMAPServer) setSelectHook(fn func(s *synthSess, mailbox string) error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.selectHook = fn
+}
+
+func (s *synthIMAPServer) setStoreHook(fn func(s *synthSess, mailbox string) error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.storeHook = fn
+}
+
+func (s *synthIMAPServer) setIdleHook(fn func(s *synthSess) error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.idleHook = fn
 }
 
 func (s *synthIMAPServer) selectCount(mailbox string) int {
@@ -1207,11 +1269,24 @@ func TestSyncRecovery_PollRetriesEmptyDiscoveryAndBreaksOnClosedConn(t *testing.
 			{Name: "FolderA", Role: ""},
 			{Name: "FolderB", Role: ""},
 		}
-		w.runPollTick(ctx, accRow, &targets, func(folderTarget) bool { return false }, false)
+		_, retrySoon := w.runPollTick(ctx, accRow, &targets, func(folderTarget) bool { return false }, false)
 
 		require.Equal(t, 1, srv.selectCount("FolderA"))
 		require.Equal(t, 0, srv.selectCount("FolderB"), "poll tick must abort remaining folders once connection is closed")
+		require.True(t, retrySoon, "single transient poll drop must request quick retry")
 		stVal, ok := tracker.get(accID)
+		require.False(t, ok && stVal.State == "error", "single transient drop must NOT surface error")
+
+		// Second consecutive transient drop stays suppressed.
+		_, retrySoon = w.runPollTick(ctx, accRow, &targets, func(folderTarget) bool { return false }, false)
+		require.True(t, retrySoon)
+		stVal, ok = tracker.get(accID)
+		require.False(t, ok && stVal.State == "error", "second transient drop must NOT surface error")
+
+		// Third consecutive drop crosses threshold and surfaces error.
+		_, retrySoon = w.runPollTick(ctx, accRow, &targets, func(folderTarget) bool { return false }, false)
+		require.False(t, retrySoon)
+		stVal, ok = tracker.get(accID)
 		require.True(t, ok)
 		require.Equal(t, "error", stVal.State)
 	})
@@ -1374,4 +1449,1208 @@ func TestSyncRecovery_BootstrapCancellationRace(t *testing.T) {
 			t.Fatalf("iteration %d: runOnce blocked on bootstrap cancellation", i)
 		}
 	}
+}
+
+type statusRecorder struct {
+	mu     stdsync.Mutex
+	states []AccountState
+	stop   func()
+}
+
+func recordAccountStatuses(t *testing.T, em *events.Emitter, accountID int64) *statusRecorder {
+	t.Helper()
+	evCh, unsub := em.Subscribe()
+	rec := &statusRecorder{}
+	done := make(chan struct{})
+	stopCh := make(chan struct{})
+	go func() {
+		defer close(done)
+		for {
+			select {
+			case <-stopCh:
+				return
+			case ev, ok := <-evCh:
+				if !ok {
+					return
+				}
+				if ev.Type != "AccountStatus" {
+					continue
+				}
+				if id, _ := ev.Payload["account_id"].(int64); id != accountID {
+					continue
+				}
+				state, _ := ev.Payload["state"].(string)
+				detail, _ := ev.Payload["detail"].(string)
+				rec.mu.Lock()
+				rec.states = append(rec.states, AccountState{State: state, Detail: detail})
+				rec.mu.Unlock()
+			}
+		}
+	}()
+	rec.stop = func() {
+		select {
+		case <-stopCh:
+		default:
+			close(stopCh)
+		}
+		unsub()
+		<-done
+	}
+	t.Cleanup(rec.stop)
+	return rec
+}
+
+func (r *statusRecorder) snapshot() []AccountState {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return append([]AccountState(nil), r.states...)
+}
+
+func (r *statusRecorder) sawError() bool {
+	for _, st := range r.snapshot() {
+		if st.State == "error" {
+			return true
+		}
+	}
+	return false
+}
+
+func newInstantWaitClock(wakeOnWait int) (*waitClock, func() []time.Duration) {
+	var mu stdsync.Mutex
+	now := time.Date(2026, 11, 30, 12, 0, 0, 0, time.UTC)
+	waitCalls := 0
+	var waits []time.Duration
+	clk := &waitClock{
+		now: func() time.Time {
+			mu.Lock()
+			defer mu.Unlock()
+			return now
+		},
+		newTimer: func(d time.Duration) (<-chan time.Time, func()) {
+			mu.Lock()
+			waitCalls++
+			waits = append(waits, d)
+			if wakeOnWait > 0 && waitCalls == wakeOnWait {
+				now = now.Add(d + 2*time.Minute)
+			} else {
+				now = now.Add(d)
+			}
+			tVal := now
+			mu.Unlock()
+			ch := make(chan time.Time, 1)
+			ch <- tVal
+			return ch, func() {}
+		},
+		checkInterval: 5 * time.Second,
+		jumpThreshold: 15 * time.Second,
+	}
+	return clk, func() []time.Duration {
+		mu.Lock()
+		defer mu.Unlock()
+		return append([]time.Duration(nil), waits...)
+	}
+}
+
+func TestSyncRecovery_TransientErrorsSuppressedAcrossAllPaths(t *testing.T) {
+	t.Run("bootstrap suppresses 1-2 login EOF failures and recovers via supervise", func(t *testing.T) {
+		const email, pass = "alice@example.com", "secret"
+		srv := startSynthIMAPServer(t, email, pass)
+		appendSynthMsg(t, srv.user, "INBOX", "Sender <s@example.test>", "Boot OK", "boot-1@example.test", "hello")
+
+		var loginAttempts atomic.Int32
+		srv.setLoginHook(func(s *synthSess, _, _ string) error {
+			if loginAttempts.Add(1) <= 2 {
+				_ = s.conn.NetConn().Close()
+				return net.ErrClosed
+			}
+			return nil
+		})
+
+		st, sec, em, writer, tracker, accID := setupWorkerHarness(t, srv.addr, email, pass)
+		rec := recordAccountStatuses(t, em, accID)
+		ctx, cancel := context.WithCancel(context.Background())
+		t.Cleanup(cancel)
+		go writer.Run(ctx)
+
+		e := NewEngine(st, sec, em)
+		e.status = tracker
+		e.waitClk, _ = newInstantWaitClock(0)
+
+		w := NewAccountWorker(accID, st, sec, writer, em)
+		w.status = tracker
+		e.mu.Lock()
+		e.workers[accID] = w
+		e.mu.Unlock()
+
+		supDone := make(chan struct{})
+		go func() {
+			defer close(supDone)
+			e.supervise(ctx, accID, w)
+		}()
+		t.Cleanup(func() {
+			cancel()
+			<-supDone
+		})
+
+		require.Eventually(t, func() bool {
+			stVal, ok := tracker.get(accID)
+			threads, _ := st.ListThreadsRecent(context.Background(), 10, 0)
+			return ok && stVal.State == "ok" && len(threads) == 1 && loginAttempts.Load() >= 3
+		}, 5*time.Second, 20*time.Millisecond)
+
+		require.False(t, rec.sawError(), "1-2 transient bootstrap login EOFs must never emit AccountStatus error; got %+v", rec.snapshot())
+	})
+
+	t.Run("IDLE post-drop reconnect suppresses 2 consecutive transient failures", func(t *testing.T) {
+		const email, pass = "alice@example.com", "secret"
+		srv := startSynthIMAPServer(t, email, pass)
+		appendSynthMsg(t, srv.user, "INBOX", "Sender <s@example.test>", "Seed", "idle-1@example.test", "one")
+
+		st, sec, em, writer, tracker, accID := setupWorkerHarness(t, srv.addr, email, pass)
+		rec := recordAccountStatuses(t, em, accID)
+		ctx, cancel := context.WithCancel(context.Background())
+		t.Cleanup(cancel)
+		go writer.Run(ctx)
+
+		w := NewAccountWorker(accID, st, sec, writer, em)
+		w.status = tracker
+		w.idleMaxLifetime = 20 * time.Second
+		w.idleCatchupInterval = 20 * time.Second
+		w.idleReconnectDelays = []time.Duration{20 * time.Millisecond, 40 * time.Millisecond}
+		w.pollInterval = 20 * time.Second
+		go w.Run(ctx)
+
+		require.Eventually(t, func() bool {
+			stVal, ok := tracker.get(accID)
+			return ok && stVal.State == "ok" && srv.idleCount.Load() == 1
+		}, 5*time.Second, 20*time.Millisecond)
+
+		// Failure #1: active IDLE drop. Failure #2: next LOGIN returns unexpected EOF.
+		// Attempt #3 succeeds.
+		var dropOnce atomic.Bool
+		srv.setLoginHook(func(s *synthSess, _, _ string) error {
+			if !dropOnce.Swap(true) {
+				_ = s.conn.NetConn().Close()
+				return net.ErrClosed
+			}
+			return nil
+		})
+		srv.closeIdleConns()
+		appendSynthMsg(t, srv.user, "INBOX", "Sender <s@example.test>", "Recovered IDLE", "idle-2@example.test", "two")
+
+		require.Eventually(t, func() bool {
+			stVal, ok := tracker.get(accID)
+			threads, _ := st.ListThreadsRecent(context.Background(), 10, 0)
+			return ok && stVal.State == "ok" && len(threads) == 2 && dropOnce.Load()
+		}, 5*time.Second, 20*time.Millisecond)
+
+		require.False(t, rec.sawError(), "IDLE post-drop + single login EOF must not surface error; got %+v", rec.snapshot())
+	})
+
+	t.Run("IDLE 25m rotation dial suppresses 1-2 login EOF failures", func(t *testing.T) {
+		const email, pass = "alice@example.com", "secret"
+		srv := startSynthIMAPServer(t, email, pass)
+		srv.suppressIDLEUpdates.Store(true)
+		appendSynthMsg(t, srv.user, "INBOX", "Sender <s@example.test>", "Seed", "rot-1@example.test", "one")
+
+		st, sec, em, writer, tracker, accID := setupWorkerHarness(t, srv.addr, email, pass)
+		rec := recordAccountStatuses(t, em, accID)
+		ctx, cancel := context.WithCancel(context.Background())
+		t.Cleanup(cancel)
+		go writer.Run(ctx)
+
+		var rotDrops atomic.Int32
+		var armed atomic.Bool
+		srv.setLoginHook(func(s *synthSess, _, _ string) error {
+			if armed.Load() && rotDrops.Add(1) <= 2 {
+				_ = s.conn.NetConn().Close()
+				return net.ErrClosed
+			}
+			return nil
+		})
+
+		w := NewAccountWorker(accID, st, sec, writer, em)
+		w.status = tracker
+		w.idleMaxLifetime = 150 * time.Millisecond
+		w.idleCatchupInterval = 10 * time.Second
+		w.idleReconnectDelays = []time.Duration{20 * time.Millisecond, 40 * time.Millisecond}
+		w.pollInterval = 20 * time.Second
+		go w.Run(ctx)
+
+		require.Eventually(t, func() bool {
+			stVal, ok := tracker.get(accID)
+			threads, _ := st.ListThreadsRecent(context.Background(), 10, 0)
+			return ok && stVal.State == "ok" && len(threads) == 1
+		}, 5*time.Second, 20*time.Millisecond)
+
+		armed.Store(true)
+		appendSynthMsg(t, srv.user, "INBOX", "Sender <s@example.test>", "After rotation", "rot-2@example.test", "two")
+
+		require.Eventually(t, func() bool {
+			stVal, ok := tracker.get(accID)
+			threads, _ := st.ListThreadsRecent(context.Background(), 10, 0)
+			return ok && stVal.State == "ok" && len(threads) == 2 && rotDrops.Load() >= 2
+		}, 5*time.Second, 20*time.Millisecond)
+
+		require.False(t, rec.sawError(), "rotation login EOFs below threshold must not surface error; got %+v", rec.snapshot())
+	})
+
+	t.Run("periodic poll suppresses 1-2 login EOFs and retries quickly", func(t *testing.T) {
+		const email, pass = "alice@example.com", "secret"
+		srv := startSynthIMAPServer(t, email, pass)
+		require.NoError(t, srv.user.Create("Archive", nil))
+		appendSynthMsg(t, srv.user, "Archive", "Sender <s@example.test>", "Polled msg", "poll-1@example.test", "hello")
+
+		st, sec, em, writer, tracker, accID := setupWorkerHarness(t, srv.addr, email, pass)
+		rec := recordAccountStatuses(t, em, accID)
+		ctx, cancel := context.WithCancel(context.Background())
+		t.Cleanup(cancel)
+		go writer.Run(ctx)
+
+		_, err := st.UpsertFolder(ctx, storage.FolderRow{AccountID: accID, Name: "Archive", Delimiter: "/"})
+		require.NoError(t, err)
+		accRow, err := st.GetAccount(ctx, accID)
+		require.NoError(t, err)
+
+		var loginAttempts atomic.Int32
+		srv.setLoginHook(func(s *synthSess, _, _ string) error {
+			if loginAttempts.Add(1) <= 2 {
+				_ = s.conn.NetConn().Close()
+				return net.ErrClosed
+			}
+			return nil
+		})
+
+		w := NewAccountWorker(accID, st, sec, writer, em)
+		w.status = tracker
+		w.setBootstrapState("ok", "")
+		w.pollInterval = 20 * time.Second
+		w.pollRetryDelay = 25 * time.Millisecond
+
+		fallbackCh := make(chan folderTarget, 1)
+		loopCtx, stopLoop := context.WithCancel(ctx)
+		loopDone := make(chan struct{})
+		go func() {
+			defer close(loopDone)
+			w.runPollLoop(loopCtx, accRow, nil, fallbackCh)
+		}()
+		t.Cleanup(func() {
+			stopLoop()
+			<-loopDone
+		})
+
+		// Trigger first immediate poll via fallbackCh; retries 2 and 3 must run via pollRetryDelay (25ms), not 20s pollInterval.
+		start := time.Now()
+		fallbackCh <- folderTarget{Name: "Archive", Role: ""}
+
+		require.Eventually(t, func() bool {
+			stVal, ok := tracker.get(accID)
+			threads, _ := st.ListThreadsRecent(context.Background(), 10, 0)
+			return ok && stVal.State == "ok" && len(threads) == 1 && loginAttempts.Load() == 3
+		}, 2*time.Second, 15*time.Millisecond)
+		require.Less(t, time.Since(start), 2*time.Second)
+		require.False(t, rec.sawError(), "1-2 transient poll login EOFs must not surface error; got %+v", rec.snapshot())
+	})
+
+	t.Run("flag replay suppresses 1-2 login EOFs without surfacing error", func(t *testing.T) {
+		const email, pass = "alice@example.com", "secret"
+		srv := startSynthIMAPServer(t, email, pass)
+		uid1 := appendSynthMsg(t, srv.user, "INBOX", "Sender <s@example.test>", "Flag seed", "flg-1@example.test", "one")
+
+		st, sec, em, writer, tracker, accID := setupWorkerHarness(t, srv.addr, email, pass)
+		rec := recordAccountStatuses(t, em, accID)
+		ctx, cancel := context.WithCancel(context.Background())
+		t.Cleanup(cancel)
+		go writer.Run(ctx)
+
+		w := NewAccountWorker(accID, st, sec, writer, em)
+		w.status = tracker
+		w.flagPollInterval = 20 * time.Millisecond
+		w.flagRetryDelays = []time.Duration{20 * time.Millisecond, 40 * time.Millisecond}
+		w.pollInterval = 20 * time.Second
+		go w.Run(ctx)
+
+		require.Eventually(t, func() bool {
+			stVal, ok := tracker.get(accID)
+			threads, _ := st.ListThreadsRecent(context.Background(), 10, 0)
+			return ok && stVal.State == "ok" && len(threads) == 1 && srv.idleCount.Load() == 1
+		}, 5*time.Second, 20*time.Millisecond)
+
+		var flagLoginAttempts atomic.Int32
+		srv.setLoginHook(func(s *synthSess, _, _ string) error {
+			if flagLoginAttempts.Add(1) <= 2 {
+				_ = s.conn.NetConn().Close()
+				return net.ErrClosed
+			}
+			return nil
+		})
+
+		var msgID int64
+		require.NoError(t, st.DB().QueryRowContext(ctx, `SELECT id FROM messages WHERE uid = ? LIMIT 1`, uid1).Scan(&msgID))
+		_, err := st.MarkMessagesRead(ctx, []int64{msgID})
+		require.NoError(t, err)
+		require.NoError(t, w.SubmitFlagOp(ctx, flagop.Op{AccountID: accID, UIDs: []int64{int64(uid1)}}))
+
+		require.Eventually(t, func() bool {
+			pending, _ := st.ListFlagIntents(context.Background(), accID, 10)
+			return len(pending) == 0 && flagLoginAttempts.Load() == 3
+		}, 3*time.Second, 20*time.Millisecond)
+
+		require.Contains(t, serverMessageFlags(t, srv.addr, email, pass, "INBOX", uid1), proto.FlagSeen)
+		require.False(t, rec.sawError(), "1-2 transient flag replay login EOFs must not surface error; got %+v", rec.snapshot())
+	})
+
+	t.Run("secondary bootstrap retry suppresses 2 transient failures without surfacing error", func(t *testing.T) {
+		const email, pass = "alice@example.com", "secret"
+		srv := startSynthIMAPServer(t, email, pass)
+		require.NoError(t, srv.user.Create("Trash", &proto.CreateOptions{SpecialUse: []proto.MailboxAttr{proto.MailboxAttrTrash}}))
+		appendSynthMsg(t, srv.user, "INBOX", "Sender <s@example.test>", "Inbox seed", "sb-1@example.test", "in")
+		appendSynthMsg(t, srv.user, "Trash", "Sender <s@example.test>", "Trash seed", "sb-2@example.test", "tr")
+
+		// Failure #1: initial bootstrap Trash SELECT drops conn.
+		// Failure #2: first retry LOGIN drops conn.
+		// Attempt #3 succeeds.
+		var trashDrops atomic.Int32
+		srv.setSelectHook(func(s *synthSess, mailbox string) error {
+			if strings.EqualFold(mailbox, "Trash") && trashDrops.Add(1) == 1 {
+				_ = s.conn.NetConn().Close()
+				return net.ErrClosed
+			}
+			return nil
+		})
+		var retryLoginDropped atomic.Bool
+		srv.setLoginHook(func(s *synthSess, _, _ string) error {
+			if trashDrops.Load() >= 1 && !retryLoginDropped.Swap(true) {
+				_ = s.conn.NetConn().Close()
+				return net.ErrClosed
+			}
+			return nil
+		})
+
+		st, sec, em, writer, tracker, accID := setupWorkerHarness(t, srv.addr, email, pass)
+		rec := recordAccountStatuses(t, em, accID)
+		ctx, cancel := context.WithCancel(context.Background())
+		t.Cleanup(cancel)
+		go writer.Run(ctx)
+
+		w := NewAccountWorker(accID, st, sec, writer, em)
+		w.status = tracker
+		w.secondaryRetryDelays = []time.Duration{20 * time.Millisecond, 40 * time.Millisecond}
+		w.pollInterval = 20 * time.Second
+		go w.Run(ctx)
+
+		require.Eventually(t, func() bool {
+			stVal, ok := tracker.get(accID)
+			threads, _ := st.ListThreadsRecent(context.Background(), 10, 0)
+			return ok && stVal.State == "ok" && len(threads) == 2 && retryLoginDropped.Load()
+		}, 5*time.Second, 20*time.Millisecond)
+
+		require.False(t, rec.sawError(), "2 transient secondary bootstrap failures must not surface error; got %+v", rec.snapshot())
+	})
+}
+
+func TestSyncRecovery_PersistentTransientOutageEscalatesWithoutFlickerAndRecovers(t *testing.T) {
+	t.Run("bootstrap outage escalates at threshold 3 without error-connecting flicker and recovers", func(t *testing.T) {
+		const email, pass = "alice@example.com", "secret"
+		srv := startSynthIMAPServer(t, email, pass)
+		appendSynthMsg(t, srv.user, "INBOX", "Sender <s@example.test>", "Healed", "heal-1@example.test", "ok")
+
+		var failLogin atomic.Bool
+		failLogin.Store(true)
+		var loginAttempts atomic.Int32
+		srv.setLoginHook(func(s *synthSess, _, _ string) error {
+			loginAttempts.Add(1)
+			if failLogin.Load() {
+				_ = s.conn.NetConn().Close()
+				return net.ErrClosed
+			}
+			return nil
+		})
+
+		st, sec, em, writer, tracker, accID := setupWorkerHarness(t, srv.addr, email, pass)
+		rec := recordAccountStatuses(t, em, accID)
+		ctx, cancel := context.WithCancel(context.Background())
+		t.Cleanup(cancel)
+		go writer.Run(ctx)
+
+		w := NewAccountWorker(accID, st, sec, writer, em)
+		w.status = tracker
+
+		// Attempts 1 & 2: transient, stay "connecting".
+		w.Run(ctx)
+		stVal, ok := tracker.get(accID)
+		require.True(t, ok)
+		require.Equal(t, "connecting", stVal.State)
+
+		w.Run(ctx)
+		stVal, _ = tracker.get(accID)
+		require.Equal(t, "connecting", stVal.State)
+
+		// Attempt 3: crosses threshold -> "error".
+		w.Run(ctx)
+		stVal, _ = tracker.get(accID)
+		require.Equal(t, "error", stVal.State)
+		require.NotEmpty(t, stVal.Detail)
+
+		// Attempt 4 while still down: must stay "error" with ZERO flicker back to "connecting".
+		w.Run(ctx)
+		stVal, _ = tracker.get(accID)
+		require.Equal(t, "error", stVal.State)
+
+		// Heal server: attempt 5 enters runOnce and recovers cleanly to "ok".
+		failLogin.Store(false)
+		runCtx, stopRun := context.WithCancel(ctx)
+		runDone := make(chan struct{})
+		go func() {
+			defer close(runDone)
+			w.Run(runCtx)
+		}()
+		t.Cleanup(func() {
+			stopRun()
+			<-runDone
+		})
+
+		require.Eventually(t, func() bool {
+			stVal, ok := tracker.get(accID)
+			threads, _ := st.ListThreadsRecent(context.Background(), 10, 0)
+			return ok && stVal.State == "ok" && len(threads) == 1
+		}, 5*time.Second, 20*time.Millisecond)
+
+		// Verify published state transitions: connecting -> error -> ok (never error -> connecting).
+		require.Eventually(t, func() bool {
+			states := rec.snapshot()
+			return len(states) >= 3 && states[len(states)-1].State == "ok"
+		}, 2*time.Second, 10*time.Millisecond)
+		states := rec.snapshot()
+		for i := 1; i < len(states); i++ {
+			require.False(t, states[i-1].State == "error" && states[i].State == "connecting",
+				"status must never flicker from error back to connecting during outage retries: %+v", states)
+		}
+	})
+
+	t.Run("IDLE outage escalates at threshold 3 without flicker and recovers", func(t *testing.T) {
+		const email, pass = "alice@example.com", "secret"
+		srv := startSynthIMAPServer(t, email, pass)
+		appendSynthMsg(t, srv.user, "INBOX", "Sender <s@example.test>", "Seed", "io-1@example.test", "one")
+
+		st, sec, em, writer, tracker, accID := setupWorkerHarness(t, srv.addr, email, pass)
+		rec := recordAccountStatuses(t, em, accID)
+		ctx, cancel := context.WithCancel(context.Background())
+		t.Cleanup(cancel)
+		go writer.Run(ctx)
+
+		w := NewAccountWorker(accID, st, sec, writer, em)
+		w.status = tracker
+		w.idleMaxLifetime = 20 * time.Second
+		w.idleCatchupInterval = 20 * time.Second
+		w.idleReconnectDelays = []time.Duration{20 * time.Millisecond, 20 * time.Millisecond}
+		w.pollInterval = 20 * time.Second
+		go w.Run(ctx)
+
+		require.Eventually(t, func() bool {
+			stVal, ok := tracker.get(accID)
+			return ok && stVal.State == "ok" && srv.idleCount.Load() == 1
+		}, 5*time.Second, 20*time.Millisecond)
+
+		var failLogin atomic.Bool
+		var failedLogins atomic.Int32
+		failLogin.Store(true)
+		srv.setLoginHook(func(s *synthSess, _, _ string) error {
+			if failLogin.Load() {
+				failedLogins.Add(1)
+				_ = s.conn.NetConn().Close()
+				return net.ErrClosed
+			}
+			return nil
+		})
+		srv.closeIdleConns()
+
+		// Wait until at least 4 failures (drop + 3 failed logins) so retry #4 also ran while in error.
+		require.Eventually(t, func() bool {
+			stVal, ok := tracker.get(accID)
+			return ok && stVal.State == "error" && failedLogins.Load() >= 3
+		}, 5*time.Second, 20*time.Millisecond)
+
+		failLogin.Store(false)
+		require.Eventually(t, func() bool {
+			stVal, ok := tracker.get(accID)
+			return ok && stVal.State == "ok"
+		}, 5*time.Second, 20*time.Millisecond)
+
+		require.Eventually(t, func() bool {
+			states := rec.snapshot()
+			return len(states) > 0 && states[len(states)-1].State == "ok"
+		}, 2*time.Second, 10*time.Millisecond)
+		states := rec.snapshot()
+		for i := 1; i < len(states); i++ {
+			require.False(t, states[i-1].State == "error" && states[i].State == "connecting",
+				"IDLE outage must never flicker error -> connecting: %+v", states)
+		}
+	})
+}
+
+func TestSyncRecovery_PermanentErrorsSurfaceImmediately(t *testing.T) {
+	t.Run("wrong password LOGIN NO AUTHENTICATIONFAILED surfaces error on attempt 1", func(t *testing.T) {
+		const email, pass = "alice@example.com", "secret"
+		srv := startSynthIMAPServer(t, email, pass)
+		srv.setLoginHook(func(_ *synthSess, _, _ string) error {
+			return &proto.Error{
+				Type: proto.StatusResponseTypeNo,
+				Code: proto.ResponseCodeAuthenticationFailed,
+				Text: "Invalid credentials",
+			}
+		})
+
+		st, sec, em, writer, tracker, accID := setupWorkerHarness(t, srv.addr, email, pass)
+		ctx, cancel := context.WithCancel(context.Background())
+		t.Cleanup(cancel)
+		go writer.Run(ctx)
+
+		w := NewAccountWorker(accID, st, sec, writer, em)
+		w.status = tracker
+		w.Run(ctx)
+
+		stVal, ok := tracker.get(accID)
+		require.True(t, ok)
+		require.Equal(t, "error", stVal.State)
+		require.Contains(t, stVal.Detail, "AUTHENTICATIONFAILED")
+	})
+
+	t.Run("SELECT INBOX NO surfaces error on attempt 1", func(t *testing.T) {
+		const email, pass = "alice@example.com", "secret"
+		srv := startSynthIMAPServer(t, email, pass)
+		srv.rejectINBOX.Store(true)
+
+		st, sec, em, writer, tracker, accID := setupWorkerHarness(t, srv.addr, email, pass)
+		ctx, cancel := context.WithCancel(context.Background())
+		t.Cleanup(cancel)
+		go writer.Run(ctx)
+
+		w := NewAccountWorker(accID, st, sec, writer, em)
+		w.status = tracker
+		w.Run(ctx)
+
+		stVal, ok := tracker.get(accID)
+		require.True(t, ok)
+		require.Equal(t, "error", stVal.State)
+		require.Contains(t, stVal.Detail, "INBOX")
+	})
+}
+
+func TestSyncRecovery_WakeFromSleepDoesNotResetFailureThreshold(t *testing.T) {
+	t.Run("flag replay wake between failure 2 and 3 resets backoff only, not failure count", func(t *testing.T) {
+		const email, pass = "alice@example.com", "secret"
+		srv := startSynthIMAPServer(t, email, pass)
+		uid1 := appendSynthMsg(t, srv.user, "INBOX", "Sender <s@example.test>", "Flag wake", "fw-1@example.test", "one")
+
+		st, sec, em, writer, tracker, accID := setupWorkerHarness(t, srv.addr, email, pass)
+		ctx, cancel := context.WithCancel(context.Background())
+		t.Cleanup(cancel)
+		go writer.Run(ctx)
+
+		// Gate each STORE attempt so we can observe status precisely after attempts 1, 2, 3, and 4.
+		var storeAttempts atomic.Int32
+		attemptReached := make(chan int32, 16)
+		releaseAttempt := make(chan struct{}, 16)
+		var failStore atomic.Bool
+		failStore.Store(true)
+		srv.setStoreHook(func(s *synthSess, _ string) error {
+			n := storeAttempts.Add(1)
+			attemptReached <- n
+			<-releaseAttempt
+			if failStore.Load() {
+				_ = s.conn.NetConn().Close()
+				return net.ErrClosed
+			}
+			return nil
+		})
+
+		// Trigger wake-from-sleep on the 2nd wait (between failure #2 and failure #3).
+		clk, getWaits := newInstantWaitClock(2)
+		w := NewAccountWorker(accID, st, sec, writer, em)
+		w.status = tracker
+		w.waitClk = clk
+		w.flagPollInterval = 20 * time.Millisecond
+		w.flagRetryDelays = []time.Duration{2 * time.Second, 5 * time.Second, 15 * time.Second}
+		w.pollInterval = 20 * time.Second
+		go w.Run(ctx)
+
+		require.Eventually(t, func() bool {
+			stVal, ok := tracker.get(accID)
+			threads, _ := st.ListThreadsRecent(context.Background(), 10, 0)
+			return ok && stVal.State == "ok" && len(threads) == 1 && srv.idleCount.Load() == 1
+		}, 5*time.Second, 20*time.Millisecond)
+
+		var msgID int64
+		require.NoError(t, st.DB().QueryRowContext(ctx, `SELECT id FROM messages WHERE uid = ? LIMIT 1`, uid1).Scan(&msgID))
+		_, err := st.MarkMessagesRead(ctx, []int64{msgID})
+		require.NoError(t, err)
+		require.NoError(t, w.SubmitFlagOp(ctx, flagop.Op{AccountID: accID, UIDs: []int64{int64(uid1)}}))
+
+		// Attempt 1 fails -> still "ok".
+		require.Equal(t, int32(1), <-attemptReached)
+		releaseAttempt <- struct{}{}
+		// Attempt 2 starts after wait #1 (2s).
+		require.Equal(t, int32(2), <-attemptReached)
+		stVal, _ := tracker.get(accID)
+		require.Equal(t, "ok", stVal.State, "failure #1 must be suppressed")
+		releaseAttempt <- struct{}{}
+
+		// Wait #2 triggers wake=true (resets backoffIdx=0, NOT flagFailures).
+		// Attempt 3 starts immediately; check status before releasing attempt 3 (failure #2 still suppressed).
+		require.Equal(t, int32(3), <-attemptReached)
+		stVal, _ = tracker.get(accID)
+		require.Equal(t, "ok", stVal.State, "failure #2 must be suppressed")
+		releaseAttempt <- struct{}{}
+
+		// Attempt 3 fails -> failure #3 MUST cross threshold to "error" despite wake after #2!
+		require.Equal(t, int32(4), <-attemptReached)
+		stVal, _ = tracker.get(accID)
+		require.Equal(t, "error", stVal.State, "failure #3 must escalate to error even after wake-from-sleep")
+
+		// Verify backoffIdx reset to 0 after wake: waits were 2s (idx 0), 5s (idx 1, woke), 2s (idx 0 again!).
+		require.Equal(t, []time.Duration{2 * time.Second, 5 * time.Second, 2 * time.Second}, getWaits())
+
+		// Heal on attempt 4 -> recovers cleanly to "ok".
+		failStore.Store(false)
+		releaseAttempt <- struct{}{}
+		require.Eventually(t, func() bool {
+			stVal, ok := tracker.get(accID)
+			pending, _ := st.ListFlagIntents(context.Background(), accID, 10)
+			return ok && stVal.State == "ok" && len(pending) == 0
+		}, 3*time.Second, 20*time.Millisecond)
+	})
+
+	t.Run("secondary bootstrap retry wake between failure 2 and 3 resets backoff only, not failure count", func(t *testing.T) {
+		const email, pass = "alice@example.com", "secret"
+		srv := startSynthIMAPServer(t, email, pass)
+		require.NoError(t, srv.user.Create("Trash", &proto.CreateOptions{SpecialUse: []proto.MailboxAttr{proto.MailboxAttrTrash}}))
+		appendSynthMsg(t, srv.user, "INBOX", "Sender <s@example.test>", "Inbox", "sw-1@example.test", "in")
+		appendSynthMsg(t, srv.user, "Trash", "Sender <s@example.test>", "Trash", "sw-2@example.test", "tr")
+
+		var trashAttempts atomic.Int32
+		attemptReached := make(chan int32, 16)
+		releaseAttempt := make(chan struct{}, 16)
+		var failTrash atomic.Bool
+		failTrash.Store(true)
+		srv.setSelectHook(func(s *synthSess, mailbox string) error {
+			if !strings.EqualFold(mailbox, "Trash") {
+				return nil
+			}
+			n := trashAttempts.Add(1)
+			attemptReached <- n
+			<-releaseAttempt
+			if failTrash.Load() {
+				_ = s.conn.NetConn().Close()
+				return net.ErrClosed
+			}
+			return nil
+		})
+
+		// Wait #1 precedes retry #1 (failure #2); wait #2 precedes retry #2 (failure #3) -> wake on wait #2.
+		clk, getWaits := newInstantWaitClock(2)
+		st, sec, em, writer, tracker, accID := setupWorkerHarness(t, srv.addr, email, pass)
+		ctx, cancel := context.WithCancel(context.Background())
+		t.Cleanup(cancel)
+		go writer.Run(ctx)
+
+		w := NewAccountWorker(accID, st, sec, writer, em)
+		w.status = tracker
+		w.waitClk = clk
+		w.secondaryRetryDelays = []time.Duration{2 * time.Second, 5 * time.Second, 15 * time.Second}
+		w.pollInterval = 20 * time.Second
+		go w.Run(ctx)
+
+		// Attempt 1 (initial bootstrap) fails -> initialFailures=1, stays "ok".
+		require.Equal(t, int32(1), <-attemptReached)
+		releaseAttempt <- struct{}{}
+
+		// Attempt 2 (retry #1 after wait #1 = 2s) fails -> consecutiveFailures=2, stays "ok".
+		require.Equal(t, int32(2), <-attemptReached)
+		stVal, _ := tracker.get(accID)
+		require.Equal(t, "ok", stVal.State)
+		releaseAttempt <- struct{}{}
+
+		// Wait #2 (5s) triggers wake=true (resets backoffIdx=0, NOT consecutiveFailures).
+		// Attempt 3 starts; failure #2 was still suppressed.
+		require.Equal(t, int32(3), <-attemptReached)
+		stVal, _ = tracker.get(accID)
+		require.Equal(t, "ok", stVal.State)
+		releaseAttempt <- struct{}{}
+
+		// Attempt 3 fails -> consecutiveFailures=3 -> MUST surface "error"!
+		require.Equal(t, int32(4), <-attemptReached)
+		stVal, _ = tracker.get(accID)
+		require.Equal(t, "error", stVal.State, "failure #3 must escalate to error after wake-from-sleep")
+		require.Equal(t, []time.Duration{2 * time.Second, 5 * time.Second, 2 * time.Second}, getWaits())
+
+		// Heal on attempt 4 -> Trash syncs and status returns to "ok".
+		failTrash.Store(false)
+		releaseAttempt <- struct{}{}
+		require.Eventually(t, func() bool {
+			stVal, ok := tracker.get(accID)
+			threads, _ := st.ListThreadsRecent(context.Background(), 10, 0)
+			return ok && stVal.State == "ok" && len(threads) == 2
+		}, 5*time.Second, 20*time.Millisecond)
+	})
+
+	t.Run("IDLE reconnect wake between failure 2 and 3 resets backoff only, not failure count", func(t *testing.T) {
+		const email, pass = "alice@example.com", "secret"
+		srv := startSynthIMAPServer(t, email, pass)
+		appendSynthMsg(t, srv.user, "INBOX", "Sender <s@example.test>", "Seed", "iw-1@example.test", "in")
+
+		st, sec, em, writer, tracker, accID := setupWorkerHarness(t, srv.addr, email, pass)
+		ctx, cancel := context.WithCancel(context.Background())
+		t.Cleanup(cancel)
+		go writer.Run(ctx)
+
+		// Wait #1 is 100ms fast reconnect after drop; wait #2 is 1s after login EOF #2 -> wake on wait #2.
+		clk, getWaits := newInstantWaitClock(2)
+		w := NewAccountWorker(accID, st, sec, writer, em)
+		w.status = tracker
+		w.waitClk = clk
+		w.idleMaxLifetime = 20 * time.Second
+		w.idleCatchupInterval = 20 * time.Second
+		w.idleReconnectDelays = []time.Duration{1 * time.Second, 2 * time.Second, 5 * time.Second}
+		w.pollInterval = 20 * time.Second
+		go w.Run(ctx)
+
+		require.Eventually(t, func() bool {
+			stVal, ok := tracker.get(accID)
+			return ok && stVal.State == "ok" && srv.idleCount.Load() == 1
+		}, 5*time.Second, 20*time.Millisecond)
+
+		var loginAttempts atomic.Int32
+		attemptReached := make(chan int32, 16)
+		releaseAttempt := make(chan struct{}, 16)
+		var failLogin atomic.Bool
+		failLogin.Store(true)
+		srv.setLoginHook(func(s *synthSess, _, _ string) error {
+			n := loginAttempts.Add(1)
+			attemptReached <- n
+			<-releaseAttempt
+			if failLogin.Load() {
+				_ = s.conn.NetConn().Close()
+				return net.ErrClosed
+			}
+			return nil
+		})
+
+		// Failure #1: active IDLE drop -> 100ms fast reconnect (wait #1).
+		srv.closeIdleConns()
+
+		// Login attempt 1 (failure #2 overall): still "connecting".
+		require.Equal(t, int32(1), <-attemptReached)
+		stVal, _ := tracker.get(accID)
+		require.Equal(t, "connecting", stVal.State)
+		releaseAttempt <- struct{}{}
+
+		// Wait #2 (1s) triggers wake=true (resets backoffIdx=0, NOT transientFailures=2).
+		// Login attempt 2 (failure #3 overall) starts; status is still "connecting".
+		require.Equal(t, int32(2), <-attemptReached)
+		stVal, _ = tracker.get(accID)
+		require.Equal(t, "connecting", stVal.State)
+		releaseAttempt <- struct{}{}
+
+		// Failure #3 MUST escalate to "error", and next wait uses delays[0]=1s (proving backoffIdx reset).
+		require.Equal(t, int32(3), <-attemptReached)
+		stVal, _ = tracker.get(accID)
+		require.Equal(t, "error", stVal.State, "IDLE failure #3 must escalate to error after wake-from-sleep")
+		require.Equal(t, []time.Duration{100 * time.Millisecond, 1 * time.Second, 1 * time.Second}, getWaits())
+
+		failLogin.Store(false)
+		releaseAttempt <- struct{}{}
+		require.Eventually(t, func() bool {
+			stVal, ok := tracker.get(accID)
+			return ok && stVal.State == "ok"
+		}, 5*time.Second, 20*time.Millisecond)
+	})
+}
+
+func TestSyncRecovery_RFC5530UnavailableAndLimitFlowThroughTransientPaths(t *testing.T) {
+	t.Run("secondary bootstrap retries NO UNAVAILABLE and NO LIMIT instead of permanently skipping", func(t *testing.T) {
+		const email, pass = "alice@example.com", "secret"
+		srv := startSynthIMAPServer(t, email, pass)
+		require.NoError(t, srv.user.Create("Trash", &proto.CreateOptions{SpecialUse: []proto.MailboxAttr{proto.MailboxAttrTrash}}))
+		appendSynthMsg(t, srv.user, "INBOX", "Sender <s@example.test>", "Inbox", "r5530-sb-1@example.test", "in")
+		appendSynthMsg(t, srv.user, "Trash", "Sender <s@example.test>", "Trash recovered", "r5530-sb-2@example.test", "tr")
+
+		var attempts atomic.Int32
+		attemptReached := make(chan int32, 16)
+		releaseAttempt := make(chan struct{}, 16)
+		srv.setSelectHook(func(_ *synthSess, mailbox string) error {
+			if !strings.EqualFold(mailbox, "Trash") {
+				return nil
+			}
+			n := attempts.Add(1)
+			attemptReached <- n
+			<-releaseAttempt
+			switch n {
+			case 1:
+				return &proto.Error{Type: proto.StatusResponseTypeNo, Code: proto.ResponseCodeUnavailable, Text: "backend overloaded"}
+			case 2:
+				return &proto.Error{Type: proto.StatusResponseTypeNo, Code: proto.ResponseCodeLimit, Text: "rate limit"}
+			case 3:
+				return &proto.Error{Type: proto.StatusResponseTypeNo, Code: proto.ResponseCodeUnavailable, Text: "still overloaded"}
+			default:
+				return nil
+			}
+		})
+
+		st, sec, em, writer, tracker, accID := setupWorkerHarness(t, srv.addr, email, pass)
+		ctx, cancel := context.WithCancel(context.Background())
+		t.Cleanup(cancel)
+		go writer.Run(ctx)
+
+		w := NewAccountWorker(accID, st, sec, writer, em)
+		w.status = tracker
+		w.secondaryRetryDelays = []time.Duration{20 * time.Millisecond, 20 * time.Millisecond}
+		w.pollInterval = 20 * time.Second
+		go w.Run(ctx)
+
+		// Attempt 1 (NO [UNAVAILABLE]) -> suppressed.
+		require.Equal(t, int32(1), <-attemptReached)
+		releaseAttempt <- struct{}{}
+		// Attempt 2 (NO [LIMIT]) -> suppressed.
+		require.Equal(t, int32(2), <-attemptReached)
+		stVal, _ := tracker.get(accID)
+		require.Equal(t, "ok", stVal.State)
+		releaseAttempt <- struct{}{}
+		// Attempt 3 (NO [UNAVAILABLE]) -> crosses threshold to "error".
+		require.Equal(t, int32(3), <-attemptReached)
+		stVal, _ = tracker.get(accID)
+		require.Equal(t, "ok", stVal.State)
+		releaseAttempt <- struct{}{}
+		// Attempt 4 -> status was "error", now succeeds and syncs Trash!
+		require.Equal(t, int32(4), <-attemptReached)
+		stVal, _ = tracker.get(accID)
+		require.Equal(t, "error", stVal.State)
+		releaseAttempt <- struct{}{}
+
+		require.Eventually(t, func() bool {
+			stVal, ok := tracker.get(accID)
+			threads, _ := st.ListThreadsRecent(context.Background(), 10, 0)
+			return ok && stVal.State == "ok" && len(threads) == 2
+		}, 5*time.Second, 20*time.Millisecond, "Trash must NOT be permanently skipped on NO [UNAVAILABLE]/[LIMIT]")
+	})
+
+	t.Run("poll treats NO UNAVAILABLE and NO LIMIT as transient rather than permanent skip", func(t *testing.T) {
+		const email, pass = "alice@example.com", "secret"
+		srv := startSynthIMAPServer(t, email, pass)
+		require.NoError(t, srv.user.Create("Archive", nil))
+		appendSynthMsg(t, srv.user, "Archive", "Sender <s@example.test>", "Archive mail", "r5530-p-1@example.test", "body")
+
+		var attempts atomic.Int32
+		srv.setSelectHook(func(_ *synthSess, mailbox string) error {
+			if mailbox != "Archive" {
+				return nil
+			}
+			switch attempts.Add(1) {
+			case 1:
+				return &proto.Error{Type: proto.StatusResponseTypeNo, Code: proto.ResponseCodeUnavailable, Text: "unavailable"}
+			case 2:
+				return &proto.Error{Type: proto.StatusResponseTypeNo, Code: proto.ResponseCodeLimit, Text: "limit"}
+			case 3:
+				return &proto.Error{Type: proto.StatusResponseTypeNo, Code: proto.ResponseCodeUnavailable, Text: "still down"}
+			default:
+				return nil
+			}
+		})
+
+		st, sec, em, writer, tracker, accID := setupWorkerHarness(t, srv.addr, email, pass)
+		ctx, cancel := context.WithCancel(context.Background())
+		t.Cleanup(cancel)
+		go writer.Run(ctx)
+
+		_, err := st.UpsertFolder(ctx, storage.FolderRow{AccountID: accID, Name: "Archive", Delimiter: "/"})
+		require.NoError(t, err)
+		accRow, err := st.GetAccount(ctx, accID)
+		require.NoError(t, err)
+
+		w := NewAccountWorker(accID, st, sec, writer, em)
+		w.status = tracker
+		w.setBootstrapState("ok", "")
+		targets := []folderTarget{{Name: "Archive", Role: ""}}
+
+		// Tick 1: NO [UNAVAILABLE] -> suppressed transient, retrySoon=true, stays "ok".
+		_, retrySoon := w.runPollTick(ctx, accRow, &targets, func(folderTarget) bool { return false }, false)
+		require.True(t, retrySoon)
+		stVal, _ := tracker.get(accID)
+		require.Equal(t, "ok", stVal.State)
+
+		// Tick 2: NO [LIMIT] -> suppressed transient, retrySoon=true, stays "ok".
+		_, retrySoon = w.runPollTick(ctx, accRow, &targets, func(folderTarget) bool { return false }, false)
+		require.True(t, retrySoon)
+		stVal, _ = tracker.get(accID)
+		require.Equal(t, "ok", stVal.State)
+
+		// Tick 3: crosses threshold -> "error", retrySoon=false.
+		_, retrySoon = w.runPollTick(ctx, accRow, &targets, func(folderTarget) bool { return false }, false)
+		require.False(t, retrySoon)
+		stVal, _ = tracker.get(accID)
+		require.Equal(t, "error", stVal.State)
+
+		// Tick 4: succeeds -> syncs Archive and returns to "ok".
+		_, retrySoon = w.runPollTick(ctx, accRow, &targets, func(folderTarget) bool { return false }, false)
+		require.False(t, retrySoon)
+		require.Eventually(t, func() bool {
+			stVal, ok := tracker.get(accID)
+			threads, _ := st.ListThreadsRecent(context.Background(), 10, 0)
+			return ok && stVal.State == "ok" && len(threads) == 1
+		}, 3*time.Second, 20*time.Millisecond)
+	})
+
+	t.Run("flag replay retries NO UNAVAILABLE and NO LIMIT transiently without deferring into FlagIntentFailure", func(t *testing.T) {
+		const email, pass = "alice@example.com", "secret"
+		srv := startSynthIMAPServer(t, email, pass)
+		uid1 := appendSynthMsg(t, srv.user, "INBOX", "Sender <s@example.test>", "Flag 5530", "r5530-f-1@example.test", "body")
+
+		st, sec, em, writer, tracker, accID := setupWorkerHarness(t, srv.addr, email, pass)
+		ctx, cancel := context.WithCancel(context.Background())
+		t.Cleanup(cancel)
+		go writer.Run(ctx)
+
+		w := NewAccountWorker(accID, st, sec, writer, em)
+		w.status = tracker
+		w.flagPollInterval = 20 * time.Millisecond
+		w.flagRetryDelays = []time.Duration{20 * time.Millisecond, 20 * time.Millisecond}
+		w.pollInterval = 20 * time.Second
+		go w.Run(ctx)
+
+		require.Eventually(t, func() bool {
+			stVal, ok := tracker.get(accID)
+			threads, _ := st.ListThreadsRecent(context.Background(), 10, 0)
+			return ok && stVal.State == "ok" && len(threads) == 1 && srv.idleCount.Load() == 1
+		}, 5*time.Second, 20*time.Millisecond)
+
+		var attempts atomic.Int32
+		attemptReached := make(chan int32, 16)
+		releaseAttempt := make(chan struct{}, 16)
+		srv.setStoreHook(func(_ *synthSess, _ string) error {
+			n := attempts.Add(1)
+			attemptReached <- n
+			<-releaseAttempt
+			switch n {
+			case 1:
+				return &proto.Error{Type: proto.StatusResponseTypeNo, Code: proto.ResponseCodeUnavailable, Text: "unavailable"}
+			case 2:
+				return &proto.Error{Type: proto.StatusResponseTypeNo, Code: proto.ResponseCodeLimit, Text: "limit"}
+			case 3:
+				return &proto.Error{Type: proto.StatusResponseTypeNo, Code: proto.ResponseCodeUnavailable, Text: "still overloaded"}
+			default:
+				return nil
+			}
+		})
+
+		var msgID int64
+		require.NoError(t, st.DB().QueryRowContext(ctx, `SELECT id FROM messages WHERE uid = ? LIMIT 1`, uid1).Scan(&msgID))
+		_, err := st.MarkMessagesRead(ctx, []int64{msgID})
+		require.NoError(t, err)
+		require.NoError(t, w.SubmitFlagOp(ctx, flagop.Op{AccountID: accID, UIDs: []int64{int64(uid1)}}))
+
+		// Attempt 1 (NO [UNAVAILABLE]) -> NOT deferred into FlagIntentFailure, stays "ok".
+		require.Equal(t, int32(1), <-attemptReached)
+		releaseAttempt <- struct{}{}
+		require.Equal(t, int32(2), <-attemptReached)
+		detail, err := st.FlagIntentFailure(ctx, accID)
+		require.NoError(t, err)
+		require.Empty(t, detail, "NO [UNAVAILABLE] must not defer intent into FlagIntentFailure")
+		stVal, _ := tracker.get(accID)
+		require.Equal(t, "ok", stVal.State)
+		releaseAttempt <- struct{}{}
+
+		// Attempt 2 (NO [LIMIT]) -> stays "ok".
+		require.Equal(t, int32(3), <-attemptReached)
+		stVal, _ = tracker.get(accID)
+		require.Equal(t, "ok", stVal.State)
+		releaseAttempt <- struct{}{}
+
+		// Attempt 3 -> crosses threshold -> "error".
+		require.Equal(t, int32(4), <-attemptReached)
+		stVal, _ = tracker.get(accID)
+		require.Equal(t, "error", stVal.State)
+		releaseAttempt <- struct{}{}
+
+		// Attempt 4 succeeds -> flag replayed and status returns to "ok".
+		require.Eventually(t, func() bool {
+			stVal, ok := tracker.get(accID)
+			pending, _ := st.ListFlagIntents(context.Background(), accID, 10)
+			return ok && stVal.State == "ok" && len(pending) == 0
+		}, 3*time.Second, 20*time.Millisecond)
+		require.Contains(t, serverMessageFlags(t, srv.addr, email, pass, "INBOX", uid1), proto.FlagSeen)
+	})
+
+	t.Run("IDLE start and rearm retry transiently on NO UNAVAILABLE and NO LIMIT without falling back to polling", func(t *testing.T) {
+		const email, pass = "alice@example.com", "secret"
+		ln, err := net.Listen("tcp", "127.0.0.1:0")
+		require.NoError(t, err)
+		defer ln.Close()
+
+		var mu stdsync.Mutex
+		msgs := []string{"From: Bob <bob@example.com>\r\nSubject: Seed\r\nMessage-ID: <r5530-i-1@example.test>\r\n\r\none"}
+		var idleAttempts atomic.Int32
+		var idleEntered atomic.Int32
+		var rejectPermanent atomic.Bool
+
+		go func() {
+			for {
+				conn, err := ln.Accept()
+				if err != nil {
+					return
+				}
+				go func(c net.Conn) {
+					defer c.Close()
+					r := bufio.NewReader(c)
+					_, _ = fmt.Fprint(c, "* OK [CAPABILITY IMAP4rev1 IDLE] ready\r\n")
+					for {
+						line, err := r.ReadString('\n')
+						if err != nil {
+							return
+						}
+						line = strings.TrimRight(line, "\r\n")
+						parts := strings.SplitN(line, " ", 2)
+						tag, rest := parts[0], ""
+						if len(parts) > 1 {
+							rest = parts[1]
+						}
+						upper := strings.ToUpper(rest)
+						switch {
+						case strings.HasPrefix(upper, "LOGIN "):
+							_, _ = fmt.Fprintf(c, "%s OK [CAPABILITY IMAP4rev1 IDLE] ok\r\n", tag)
+						case strings.HasPrefix(upper, "LIST "):
+							_, _ = fmt.Fprint(c, "* LIST (\\HasNoChildren) \"/\" \"INBOX\"\r\n")
+							_, _ = fmt.Fprintf(c, "%s OK LIST ok\r\n", tag)
+						case strings.HasPrefix(upper, "SELECT "):
+							mu.Lock()
+							n := len(msgs)
+							mu.Unlock()
+							_, _ = fmt.Fprintf(c, "* %d EXISTS\r\n* OK [UIDVALIDITY 1] ok\r\n* OK [UIDNEXT %d] ok\r\n", n, n+1)
+							_, _ = fmt.Fprintf(c, "%s OK [READ-WRITE] SELECT ok\r\n", tag)
+						case strings.HasPrefix(upper, "UID SEARCH "):
+							mu.Lock()
+							n := len(msgs)
+							mu.Unlock()
+							since := 0
+							if idx := strings.Index(upper, "UID "); idx >= 0 {
+								f := strings.Fields(upper[idx+4:])
+								if len(f) > 0 {
+									lhs := strings.SplitN(f[0], ":", 2)[0]
+									since, _ = strconv.Atoi(lhs)
+								}
+							}
+							var hits []string
+							for i := since; i <= n; i++ {
+								if i >= 1 {
+									hits = append(hits, strconv.Itoa(i))
+								}
+							}
+							if len(hits) > 0 {
+								_, _ = fmt.Fprintf(c, "* SEARCH %s\r\n", strings.Join(hits, " "))
+							} else {
+								_, _ = fmt.Fprint(c, "* SEARCH\r\n")
+							}
+							_, _ = fmt.Fprintf(c, "%s OK SEARCH ok\r\n", tag)
+						case strings.HasPrefix(upper, "UID FETCH "):
+							mu.Lock()
+							snapshot := append([]string(nil), msgs...)
+							mu.Unlock()
+							for idx, raw := range snapshot {
+								uid := idx + 1
+								if strings.Contains(rest, strconv.Itoa(uid)) {
+									_, _ = fmt.Fprintf(c, "* %d FETCH (UID %d FLAGS () INTERNALDATE \"16-Nov-2026 07:30:00 +0000\" BODY[] {%d}\r\n%s)\r\n", uid, uid, len(raw), raw)
+								}
+							}
+							_, _ = fmt.Fprintf(c, "%s OK FETCH ok\r\n", tag)
+						case upper == "IDLE":
+							if rejectPermanent.Load() {
+								_, _ = fmt.Fprintf(c, "%s NO IDLE disabled\r\n", tag)
+								continue
+							}
+							// 1, 2: initial start transient failures; 3: enters IDLE;
+							// 4: rearm after catchup transient failure; 5: reconnect start transient failure;
+							// 6+: enters IDLE cleanly.
+							switch idleAttempts.Add(1) {
+							case 1, 4:
+								_, _ = fmt.Fprintf(c, "%s NO [UNAVAILABLE] IDLE overloaded\r\n", tag)
+								continue
+							case 2, 5:
+								_, _ = fmt.Fprintf(c, "%s NO [LIMIT] IDLE limit\r\n", tag)
+								continue
+							}
+							_, _ = fmt.Fprint(c, "+ idling\r\n")
+							idleEntered.Add(1)
+							for {
+								doneLine, derr := r.ReadString('\n')
+								if derr != nil {
+									return
+								}
+								if strings.EqualFold(strings.TrimSpace(doneLine), "DONE") {
+									_, _ = fmt.Fprintf(c, "%s OK IDLE terminated\r\n", tag)
+									break
+								}
+							}
+						default:
+							_, _ = fmt.Fprintf(c, "%s OK ok\r\n", tag)
+						}
+					}
+				}(conn)
+			}
+		}()
+
+		st, sec, em, writer, tracker, accID := setupWorkerHarness(t, ln.Addr().String(), email, pass)
+		rec := recordAccountStatuses(t, em, accID)
+		ctx, cancel := context.WithCancel(context.Background())
+		t.Cleanup(cancel)
+		go writer.Run(ctx)
+
+		role := "inbox"
+		_, err = st.UpsertFolder(ctx, storage.FolderRow{AccountID: accID, Name: "INBOX", Delimiter: "/", Role: &role})
+		require.NoError(t, err)
+		accRow, err := st.GetAccount(ctx, accID)
+		require.NoError(t, err)
+
+		w := NewAccountWorker(accID, st, sec, writer, em)
+		w.status = tracker
+		w.idleMaxLifetime = 20 * time.Second
+		// Short catchup interval triggers DONE -> syncFolder -> rearm IDLE (attempt #4).
+		w.idleCatchupInterval = 80 * time.Millisecond
+		w.idleReconnectDelays = []time.Duration{20 * time.Millisecond, 20 * time.Millisecond}
+
+		fallbackCh := make(chan folderTarget, 2)
+		idleCtx, stopIdle := context.WithCancel(ctx)
+		idleDone := make(chan struct{})
+		go func() {
+			defer close(idleDone)
+			w.runIDLE(idleCtx, accRow, "INBOX", "inbox", fallbackCh)
+		}()
+		t.Cleanup(func() {
+			stopIdle()
+			<-idleDone
+		})
+
+		// Wait until IDLE survived start failures (#1 UNAVAILABLE, #2 LIMIT), entered (#3),
+		// triggered catchup rearm failure (#4 UNAVAILABLE), reconnect failure (#5 LIMIT),
+		// and re-entered IDLE cleanly (#6).
+		require.Eventually(t, func() bool {
+			stVal, ok := tracker.get(accID)
+			return ok && stVal.State == "ok" && idleAttempts.Load() >= 6 && idleEntered.Load() >= 2
+		}, 5*time.Second, 20*time.Millisecond)
+
+		// Confirm fallbackCh was NEVER triggered on transient RFC 5530 errors.
+		select {
+		case ft := <-fallbackCh:
+			t.Fatalf("unexpected fallback to polling on transient RFC 5530 error: %+v", ft)
+		default:
+		}
+		require.False(t, rec.sawError(), "2 transient NO [UNAVAILABLE]/[LIMIT] on IDLE start/rearm must not surface error; got %+v", rec.snapshot())
+
+		// Now flip to permanent NO IDLE disabled: next catchup rearm MUST fall back to polling.
+		rejectPermanent.Store(true)
+		select {
+		case ft := <-fallbackCh:
+			require.Equal(t, "INBOX", ft.Name)
+		case <-time.After(3 * time.Second):
+			t.Fatal("permanent NO IDLE disabled must fall back to polling")
+		}
+	})
 }

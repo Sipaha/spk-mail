@@ -3,7 +3,14 @@ package imap
 import (
 	"bytes"
 	"context"
+	"crypto/tls"
+	"crypto/x509"
 	"encoding/base64"
+	"errors"
+	"fmt"
+	"io"
+	"net"
+	"syscall"
 	"testing"
 	"time"
 
@@ -203,5 +210,229 @@ func TestIdle_ReplaysNotificationArrivedWhileNotIdling(t *testing.T) {
 		require.Equal(t, NotifExists, n.Kind)
 	case <-time.After(10 * time.Second):
 		t.Fatal("notification that arrived while not idling was lost — the message would stay invisible until the session bounces")
+	}
+}
+
+func TestErrorClassification_TransientAndCommandRejectionMutuallyExclusive(t *testing.T) {
+	tests := []struct {
+		name      string
+		err       error
+		transient bool
+		rejection bool
+	}{
+		{
+			name:      "nil error",
+			err:       nil,
+			transient: false,
+			rejection: false,
+		},
+		{
+			name:      "context canceled",
+			err:       context.Canceled,
+			transient: false,
+			rejection: false,
+		},
+		{
+			name:      "wrapped context canceled",
+			err:       fmt.Errorf("imap login: %w", context.Canceled),
+			transient: false,
+			rejection: false,
+		},
+		{
+			name:      "net OpError wrapping context canceled",
+			err:       &net.OpError{Op: "read", Net: "tcp", Err: context.Canceled},
+			transient: false,
+			rejection: false,
+		},
+		{
+			name:      "io.EOF",
+			err:       io.EOF,
+			transient: true,
+			rejection: false,
+		},
+		{
+			name:      "io.ErrUnexpectedEOF",
+			err:       io.ErrUnexpectedEOF,
+			transient: true,
+			rejection: false,
+		},
+		{
+			name:      "wrapped imap login unexpected EOF",
+			err:       fmt.Errorf("imap login: %w", io.ErrUnexpectedEOF),
+			transient: true,
+			rejection: false,
+		},
+		{
+			name:      "context.DeadlineExceeded",
+			err:       context.DeadlineExceeded,
+			transient: true,
+			rejection: false,
+		},
+		{
+			name:      "wrapped context.DeadlineExceeded",
+			err:       fmt.Errorf("imap select: %w", context.DeadlineExceeded),
+			transient: true,
+			rejection: false,
+		},
+		{
+			name:      "net.ErrClosed",
+			err:       net.ErrClosed,
+			transient: true,
+			rejection: false,
+		},
+		{
+			name:      "net.OpError",
+			err:       &net.OpError{Op: "read", Net: "tcp", Err: errors.New("connection broken")},
+			transient: true,
+			rejection: false,
+		},
+		{
+			name:      "net.DNSError",
+			err:       &net.DNSError{Err: "no such host", Name: "imap.example.com", IsTemporary: true},
+			transient: true,
+			rejection: false,
+		},
+		{
+			name:      "syscall.ECONNRESET",
+			err:       fmt.Errorf("read: %w", syscall.ECONNRESET),
+			transient: true,
+			rejection: false,
+		},
+		{
+			name:      "syscall.EPIPE",
+			err:       syscall.EPIPE,
+			transient: true,
+			rejection: false,
+		},
+		{
+			name:      "syscall.ECONNABORTED",
+			err:       syscall.ECONNABORTED,
+			transient: true,
+			rejection: false,
+		},
+		{
+			name:      "syscall.ECONNREFUSED",
+			err:       syscall.ECONNREFUSED,
+			transient: true,
+			rejection: false,
+		},
+		{
+			name:      "syscall.ETIMEDOUT",
+			err:       syscall.ETIMEDOUT,
+			transient: true,
+			rejection: false,
+		},
+		{
+			name:      "syscall.ENETUNREACH",
+			err:       syscall.ENETUNREACH,
+			transient: true,
+			rejection: false,
+		},
+		{
+			name:      "syscall.EHOSTUNREACH",
+			err:       syscall.EHOSTUNREACH,
+			transient: true,
+			rejection: false,
+		},
+		{
+			name:      "IMAP BYE",
+			err:       &imap.Error{Type: imap.StatusResponseTypeBye, Text: "Server restarting"},
+			transient: true,
+			rejection: false,
+		},
+		{
+			name:      "IMAP NO UNAVAILABLE",
+			err:       &imap.Error{Type: imap.StatusResponseTypeNo, Code: imap.ResponseCodeUnavailable, Text: "Try again later"},
+			transient: true,
+			rejection: false,
+		},
+		{
+			name:      "wrapped IMAP NO UNAVAILABLE",
+			err:       fmt.Errorf("flag STORE: %w", &imap.Error{Type: imap.StatusResponseTypeNo, Code: imap.ResponseCodeUnavailable, Text: "Overloaded"}),
+			transient: true,
+			rejection: false,
+		},
+		{
+			name:      "IMAP NO LIMIT",
+			err:       &imap.Error{Type: imap.StatusResponseTypeNo, Code: imap.ResponseCodeLimit, Text: "Too many connections"},
+			transient: true,
+			rejection: false,
+		},
+		{
+			name:      "IMAP NO AUTHENTICATIONFAILED",
+			err:       fmt.Errorf("imap login: %w", &imap.Error{Type: imap.StatusResponseTypeNo, Code: imap.ResponseCodeAuthenticationFailed, Text: "Invalid credentials"}),
+			transient: false,
+			rejection: true,
+		},
+		{
+			name:      "IMAP plain NO",
+			err:       &imap.Error{Type: imap.StatusResponseTypeNo, Text: "IDLE disabled"},
+			transient: false,
+			rejection: true,
+		},
+		{
+			name:      "IMAP BAD",
+			err:       &imap.Error{Type: imap.StatusResponseTypeBad, Text: "Syntax error"},
+			transient: false,
+			rejection: true,
+		},
+		{
+			name:      "x509.UnknownAuthorityError",
+			err:       x509.UnknownAuthorityError{},
+			transient: false,
+			rejection: false,
+		},
+		{
+			name:      "x509.HostnameError",
+			err:       x509.HostnameError{Host: "imap.example.com"},
+			transient: false,
+			rejection: false,
+		},
+		{
+			name:      "x509.CertificateInvalidError",
+			err:       x509.CertificateInvalidError{Reason: x509.Expired},
+			transient: false,
+			rejection: false,
+		},
+		{
+			name:      "x509.SystemRootsError",
+			err:       x509.SystemRootsError{Err: errors.New("no system roots")},
+			transient: false,
+			rejection: false,
+		},
+		{
+			name:      "tls.RecordHeaderError",
+			err:       tls.RecordHeaderError{Msg: "first record does not look like a TLS handshake"},
+			transient: false,
+			rejection: false,
+		},
+		{
+			name:      "tls.CertificateVerificationError",
+			err:       &tls.CertificateVerificationError{Err: errors.New("verify failed")},
+			transient: false,
+			rejection: false,
+		},
+		{
+			name:      "net.OpError wrapping x509.UnknownAuthorityError",
+			err:       &net.OpError{Op: "handshake", Net: "tcp", Err: x509.UnknownAuthorityError{}},
+			transient: false,
+			rejection: false,
+		},
+		{
+			name:      "generic local error",
+			err:       errors.New("secret not found"),
+			transient: false,
+			rejection: false,
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			gotTransient := IsTransientError(tc.err)
+			gotRejection := IsCommandRejection(tc.err)
+			require.Equal(t, tc.transient, gotTransient, "IsTransientError(%v)", tc.err)
+			require.Equal(t, tc.rejection, gotRejection, "IsCommandRejection(%v)", tc.err)
+			require.False(t, gotTransient && gotRejection, "IsTransientError and IsCommandRejection must be mutually exclusive")
+		})
 	}
 }

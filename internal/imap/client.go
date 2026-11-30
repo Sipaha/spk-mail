@@ -5,6 +5,7 @@ package imap
 import (
 	"context"
 	"crypto/tls"
+	"crypto/x509"
 	"errors"
 	"fmt"
 	"io"
@@ -14,6 +15,7 @@ import (
 	"strings"
 	"sync"
 	"sync/atomic"
+	"syscall"
 	"time"
 
 	"github.com/emersion/go-imap/v2"
@@ -417,9 +419,84 @@ func (c *Client) CapabilitiesWithContext(ctx context.Context) (map[string]bool, 
 	return out, nil
 }
 
-// IsCommandRejection distinguishes a tagged command response from a broken
-// transport. A denied mailbox must not block independent mailbox operations.
+// isTransientIMAPError reports whether an IMAP status response indicates a
+// temporary server condition (untagged BYE or RFC 5530 NO [UNAVAILABLE] /
+// NO [LIMIT]) rather than a permanent command rejection.
+func isTransientIMAPError(e *imap.Error) bool {
+	if e == nil {
+		return false
+	}
+	if e.Type == imap.StatusResponseTypeBye {
+		return true
+	}
+	return e.Type == imap.StatusResponseTypeNo &&
+		(e.Code == imap.ResponseCodeUnavailable || e.Code == imap.ResponseCodeLimit)
+}
+
+// IsCommandRejection distinguishes a permanent tagged command rejection from a
+// broken transport or temporary RFC 5530 server overload (NO [UNAVAILABLE] /
+// NO [LIMIT]). A denied mailbox must not block independent mailbox operations,
+// whereas temporary overload flows through transient retry paths.
 func IsCommandRejection(err error) bool {
 	var rejected *imap.Error
-	return errors.As(err, &rejected) && (rejected.Type == imap.StatusResponseTypeNo || rejected.Type == imap.StatusResponseTypeBad)
+	return errors.As(err, &rejected) &&
+		(rejected.Type == imap.StatusResponseTypeNo || rejected.Type == imap.StatusResponseTypeBad) &&
+		!isTransientIMAPError(rejected)
+}
+
+// IsTransientError reports whether err is a temporary transport, timeout, or
+// server-overload failure eligible for silent retry below the transient error
+// threshold. Uses a positive allowlist so permanent IMAP rejections, TLS
+// certificate/protocol mismatches, cancellations, secrets/keyring errors, and
+// local storage errors always return false.
+func IsTransientError(err error) bool {
+	if err == nil || errors.Is(err, context.Canceled) {
+		return false
+	}
+
+	var (
+		certInvalid x509.CertificateInvalidError
+		hostnameErr x509.HostnameError
+		unknownAuth x509.UnknownAuthorityError
+		sysRootsErr x509.SystemRootsError
+		recordHdr   tls.RecordHeaderError
+		certVerify  *tls.CertificateVerificationError
+	)
+	if errors.As(err, &certInvalid) ||
+		errors.As(err, &hostnameErr) ||
+		errors.As(err, &unknownAuth) ||
+		errors.As(err, &sysRootsErr) ||
+		errors.As(err, &recordHdr) ||
+		errors.As(err, &certVerify) {
+		return false
+	}
+
+	var imapErr *imap.Error
+	if errors.As(err, &imapErr) {
+		return isTransientIMAPError(imapErr)
+	}
+
+	if errors.Is(err, io.EOF) ||
+		errors.Is(err, io.ErrUnexpectedEOF) ||
+		errors.Is(err, context.DeadlineExceeded) ||
+		errors.Is(err, net.ErrClosed) {
+		return true
+	}
+
+	var netErr net.Error
+	if errors.As(err, &netErr) {
+		return true
+	}
+
+	if errors.Is(err, syscall.ECONNRESET) ||
+		errors.Is(err, syscall.EPIPE) ||
+		errors.Is(err, syscall.ECONNABORTED) ||
+		errors.Is(err, syscall.ECONNREFUSED) ||
+		errors.Is(err, syscall.ETIMEDOUT) ||
+		errors.Is(err, syscall.ENETUNREACH) ||
+		errors.Is(err, syscall.EHOSTUNREACH) {
+		return true
+	}
+
+	return false
 }

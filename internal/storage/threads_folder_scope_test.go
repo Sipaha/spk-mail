@@ -4,6 +4,7 @@ import (
 	"context"
 	"database/sql"
 	"fmt"
+	"strings"
 	"testing"
 	"time"
 
@@ -202,10 +203,62 @@ func TestListThreads_FolderScopeUnreadFlaggedAndScale(t *testing.T) {
 		return nil
 	}))
 
+	// Deterministically verify that SQLite uses the V11 folder/thread indexes
+	// rather than falling back to a full messages table scan.
+	planRows, err := s.readDB.QueryContext(ctx, `EXPLAIN QUERY PLAN
+		WITH scoped_threads AS (
+			SELECT m.thread_id, MAX(m.date) AS folder_last_date
+			FROM messages m
+			WHERE m.thread_id IS NOT NULL AND m.folder_id = ? AND m.account_id = ?
+			GROUP BY m.thread_id
+			ORDER BY folder_last_date DESC, m.thread_id DESC
+			LIMIT ? OFFSET ?
+		)
+		SELECT t.id, t.subject_norm, st.folder_last_date,
+			(SELECT COUNT(*) FROM messages m2 WHERE m2.thread_id = t.id AND m2.folder_id = ?) AS msg_count,
+			(SELECT COUNT(*) FROM messages m2 WHERE m2.thread_id = t.id AND m2.folder_id = ?
+				AND NOT EXISTS (SELECT 1 FROM json_each(m2.flags) WHERE value = '\Seen')) AS unread_count,
+			CASE WHEN EXISTS (
+				SELECT 1 FROM messages m2 WHERE m2.thread_id = t.id AND m2.folder_id = ?
+				AND EXISTS (SELECT 1 FROM json_each(m2.flags) WHERE value = '\Flagged')
+			) THEN 1 ELSE 0 END AS has_flagged,
+			CASE WHEN EXISTS (
+				SELECT 1 FROM messages m2 WHERE m2.thread_id = t.id AND m2.folder_id = ? AND m2.has_attachments = 1
+			) THEN 1 ELSE 0 END AS has_attach,
+			(SELECT m2.from_addr FROM messages m2 WHERE m2.thread_id = t.id AND m2.folder_id = ? ORDER BY m2.date DESC, m2.id DESC LIMIT 1) AS last_from,
+			(SELECT SUBSTR(COALESCE(m2.body_text, ''), 1, 200) FROM messages m2 WHERE m2.thread_id = t.id AND m2.folder_id = ? ORDER BY m2.date DESC, m2.id DESC LIMIT 1) AS snippet,
+			(SELECT m2.account_id FROM messages m2 WHERE m2.thread_id = t.id AND m2.folder_id = ? ORDER BY m2.date DESC, m2.id DESC LIMIT 1) AS account_id
+		FROM scoped_threads st
+		JOIN threads t ON t.id = st.thread_id
+		ORDER BY st.folder_last_date DESC, t.id DESC`,
+		inboxID, accID, 200, 0, inboxID, inboxID, inboxID, inboxID, inboxID, inboxID, inboxID,
+	)
+	require.NoError(t, err)
+	defer planRows.Close()
+	var planDetails []string
+	for planRows.Next() {
+		var id, parent, notUsed int
+		var detail string
+		require.NoError(t, planRows.Scan(&id, &parent, &notUsed, &detail))
+		planDetails = append(planDetails, detail)
+	}
+	require.NoError(t, planRows.Err())
+	planText := strings.Join(planDetails, "\n")
+	require.Contains(t, planText, "idx_messages_folder_thread_date", "folder thread listing must use V11 folder_thread_date index:\n%s", planText)
+	require.Contains(t, planText, "idx_messages_thread_folder_date", "folder thread metadata subqueries must use V11 thread_folder_date index:\n%s", planText)
+	require.NotContains(t, planText, "SCAN m", "folder thread listing must not perform a full messages table scan:\n%s", planText)
+
+	maxQueryDuration := 250 * time.Millisecond
+	if raceDetectorEnabled {
+		// Pure-Go modernc.org/sqlite runs ~16-24x slower under -race, especially
+		// during parallel `go test -race ./...` CPU contention.
+		maxQueryDuration = 2 * time.Second
+	}
+
 	start := time.Now()
 	page, err := s.ListThreads(ctx, ThreadFilter{AccountID: &accID, FolderID: &inboxID}, 200, 0)
 	require.NoError(t, err)
 	require.Len(t, page, 200)
-	require.Less(t, time.Since(start), 250*time.Millisecond)
+	require.Less(t, time.Since(start), maxQueryDuration)
 	require.Equal(t, int64(4001), page[0].LastDate)
 }

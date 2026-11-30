@@ -14,6 +14,8 @@ import (
 	"github.com/spk/spk-mail/internal/storage"
 )
 
+const defaultTransientErrorThreshold = 3
+
 var (
 	defaultFlagRetryDelays = []time.Duration{
 		2 * time.Second, 5 * time.Second, 15 * time.Second, 30 * time.Second,
@@ -44,27 +46,33 @@ type AccountWorker struct {
 	// running in parallel.
 	syncMu stdsync.Mutex
 
-	stateMu         stdsync.Mutex
-	bootstrapState  string
-	bootstrapDetail string
-	inboxState      string
-	inboxDetail     string
-	pollState       string
-	pollDetail      string
-	secondaryErr    string
-	flagError       string
-	lastPublished   AccountState
-	hasPublished    bool
+	stateMu           stdsync.Mutex
+	bootstrapState    string
+	bootstrapDetail   string
+	inboxState        string
+	inboxDetail       string
+	pollState         string
+	pollDetail        string
+	secondaryErr      string
+	flagError         string
+	bootstrapFailures int
+	pollFailures      int
+	pollInboxFailures int
+	lastPublished     AccountState
+	hasPublished      bool
 
 	// Optional test overrides; zero values select production defaults.
-	idleMaxLifetime      time.Duration
-	idleCatchupInterval  time.Duration
-	pollInterval         time.Duration
-	commandTimeout       time.Duration
-	flagPollInterval     time.Duration
-	flagRetryDelays      []time.Duration
-	secondaryRetryDelays []time.Duration
-	waitClk              *waitClock
+	idleMaxLifetime         time.Duration
+	idleCatchupInterval     time.Duration
+	idleReconnectDelays     []time.Duration
+	pollInterval            time.Duration
+	pollRetryDelay          time.Duration
+	commandTimeout          time.Duration
+	flagPollInterval        time.Duration
+	flagRetryDelays         []time.Duration
+	secondaryRetryDelays    []time.Duration
+	transientErrorThreshold int
+	waitClk                 *waitClock
 }
 
 // NewAccountWorker constructs a worker. It does no I/O.
@@ -118,8 +126,36 @@ func (w *AccountWorker) recomputeStatusLocked() {
 	}
 }
 
+func (w *AccountWorker) transientThreshold() int {
+	if w.transientErrorThreshold > 0 {
+		return w.transientErrorThreshold
+	}
+	return defaultTransientErrorThreshold
+}
+
+// beginBootstrapAttempt resets stale child-loop state before a new runOnce
+// attempt while preserving bootstrapFailures and any already-surfaced bootstrap
+// "error" so prolonged outage retries do not flicker back to "connecting".
+func (w *AccountWorker) beginBootstrapAttempt() {
+	w.stateMu.Lock()
+	defer w.stateMu.Unlock()
+	if w.bootstrapState != "error" {
+		w.bootstrapState = "connecting"
+		w.bootstrapDetail = ""
+	}
+	w.inboxState = ""
+	w.inboxDetail = ""
+	w.pollState = ""
+	w.pollDetail = ""
+	w.secondaryErr = ""
+	w.flagError = ""
+	w.pollFailures = 0
+	w.pollInboxFailures = 0
+	w.recomputeStatusLocked()
+}
+
 // setStatus forces the worker's published status (used for top-level Run errors
-// and clean "connecting" resets at the start of runOnce).
+// and explicit "connecting" resets).
 func (w *AccountWorker) setStatus(state, detail string) {
 	w.stateMu.Lock()
 	defer w.stateMu.Unlock()
@@ -132,6 +168,8 @@ func (w *AccountWorker) setStatus(state, detail string) {
 		w.pollDetail = ""
 		w.secondaryErr = ""
 		w.flagError = ""
+		w.pollFailures = 0
+		w.pollInboxFailures = 0
 		w.recomputeStatusLocked()
 		return
 	}
@@ -143,6 +181,9 @@ func (w *AccountWorker) setBootstrapState(state, detail string) {
 	defer w.stateMu.Unlock()
 	w.bootstrapState = state
 	w.bootstrapDetail = detail
+	if state == "ok" {
+		w.bootstrapFailures = 0
+	}
 	w.recomputeStatusLocked()
 }
 
@@ -151,6 +192,20 @@ func (w *AccountWorker) setInboxState(state, detail string) {
 	defer w.stateMu.Unlock()
 	w.inboxState = state
 	w.inboxDetail = detail
+	w.recomputeStatusLocked()
+}
+
+// setInboxConnecting marks inbox as "connecting" unless it has already surfaced
+// an "error", avoiding "error" -> "connecting" -> "error" flicker during
+// prolonged outage retries.
+func (w *AccountWorker) setInboxConnecting() {
+	w.stateMu.Lock()
+	defer w.stateMu.Unlock()
+	if w.inboxState == "error" {
+		return
+	}
+	w.inboxState = "connecting"
+	w.inboxDetail = ""
 	w.recomputeStatusLocked()
 }
 
@@ -194,6 +249,28 @@ func (w *AccountWorker) dialConfiguredClient(ctx context.Context, acc storage.Ac
 // supervise loop can apply its tiered exponential backoff.
 func (w *AccountWorker) Run(ctx context.Context) {
 	if err := w.runOnce(ctx); err != nil {
+		if ctx.Err() != nil {
+			return
+		}
+		if imap.IsTransientError(err) {
+			w.stateMu.Lock()
+			w.bootstrapFailures++
+			n := w.bootstrapFailures
+			threshold := w.transientThreshold()
+			w.stateMu.Unlock()
+			if n < threshold {
+				slog.Warn("account worker transient error; retrying",
+					"account_id", w.accountID,
+					"attempt", n,
+					"threshold", threshold,
+					"err", err,
+				)
+				return
+			}
+			slog.Warn("account worker error", "account_id", w.accountID, "attempt", n, "err", err)
+			w.setStatus("error", err.Error())
+			return
+		}
 		slog.Warn("account worker error", "account_id", w.accountID, "err", err)
 		w.setStatus("error", err.Error())
 	}
@@ -223,7 +300,7 @@ func (w *AccountWorker) runOnce(ctx context.Context) error {
 		return err
 	}
 
-	w.setStatus("connecting", "")
+	w.beginBootstrapAttempt()
 
 	bootstrapClient, err := w.dialConfiguredClient(runCtx, acc, pw)
 	if err != nil {
@@ -326,7 +403,7 @@ func (w *AccountWorker) runOnce(ctx context.Context) error {
 				continue
 			}
 			slog.Warn("initial secondary folder sync failed; scheduling retry", "account_id", w.accountID, "folder_id", f.id, "folder", f.info.Name, "err", err)
-			if firstSecondaryErr == nil {
+			if firstSecondaryErr == nil || (imap.IsTransientError(firstSecondaryErr) && !imap.IsTransientError(err)) {
 				firstSecondaryErr = err
 			}
 			if bootstrapClient.IsClosed() {
@@ -342,11 +419,14 @@ func (w *AccountWorker) runOnce(ctx context.Context) error {
 	closeBootstrap()
 
 	if len(retrySecondary) > 0 {
-		w.setSecondaryError(firstSecondaryErr.Error())
+		initialFailures := 1
+		if !imap.IsTransientError(firstSecondaryErr) || initialFailures >= w.transientThreshold() {
+			w.setSecondaryError(firstSecondaryErr.Error())
+		}
 		wg.Add(1)
 		go func(pending []syncedFolderEntry) {
 			defer wg.Done()
-			w.runSecondaryBootstrapRetry(runCtx, acc, pending)
+			w.runSecondaryBootstrapRetry(runCtx, acc, pending, initialFailures)
 		}(retrySecondary)
 	}
 
@@ -363,29 +443,43 @@ func (w *AccountWorker) runOnce(ctx context.Context) error {
 	ticker := time.NewTicker(pollTick)
 	defer ticker.Stop()
 
-	flagAttempt := 0
+	flagBackoffIdx := 0
+	flagFailures := 0
 	for {
 		if err := w.drainFlagIntentsOnDemand(runCtx, acc); err != nil {
 			if runCtx.Err() != nil {
 				return nil
 			}
-			d := flagDelays[min(flagAttempt, len(flagDelays)-1)]
-			flagAttempt++
-			slog.Warn("flag sync failed; retrying locally", "account_id", w.accountID, "attempt", flagAttempt, "retry_in", d, "err", err)
-			w.setFlagError(err.Error())
+			d := flagDelays[min(flagBackoffIdx, len(flagDelays)-1)]
+			flagBackoffIdx++
+			flagFailures++
+			isTransient := imap.IsTransientError(err)
+			threshold := w.transientThreshold()
+			slog.Warn("flag sync failed; retrying locally",
+				"account_id", w.accountID,
+				"attempt", flagFailures,
+				"transient", isTransient,
+				"threshold", threshold,
+				"retry_in", d,
+				"err", err,
+			)
+			if !isTransient || flagFailures >= threshold {
+				w.setFlagError(err.Error())
+			}
 			woke, cancelled := waitWithWakeDetection(runCtx, d, w.waitClk)
 			if cancelled {
 				return nil
 			}
 			if woke {
 				slog.Info("flag sync: wake from sleep detected, resetting backoff", "account_id", w.accountID)
-				flagAttempt = 0
+				flagBackoffIdx = 0
 			}
 			continue
 		}
-		if flagAttempt > 0 {
+		if flagFailures > 0 {
 			slog.Info("flag sync recovered", "account_id", w.accountID)
-			flagAttempt = 0
+			flagBackoffIdx = 0
+			flagFailures = 0
 		}
 		select {
 		case <-runCtx.Done():
@@ -399,23 +493,25 @@ func (w *AccountWorker) runOnce(ctx context.Context) error {
 // runSecondaryBootstrapRetry finishes initial sync for any non-INBOX folders
 // (including trash/spam, which are excluded from periodic poll) that failed
 // during bootstrap. Each attempt uses a fresh on-demand IMAP connection and
-// keeps secondaryErr set until every folder succeeds or is rejected (NO/BAD).
-func (w *AccountWorker) runSecondaryBootstrapRetry(ctx context.Context, acc storage.AccountRow, pending []syncedFolderEntry) {
+// keeps secondaryErr set once escalated until every folder succeeds or is
+// permanently rejected (NO/BAD).
+func (w *AccountWorker) runSecondaryBootstrapRetry(ctx context.Context, acc storage.AccountRow, pending []syncedFolderEntry, initialFailures int) {
 	delays := w.secondaryRetryDelays
 	if len(delays) == 0 {
 		delays = defaultSecondaryRetryDelays
 	}
-	attempt := 0
+	backoffIdx := 0
+	consecutiveFailures := initialFailures
 	for len(pending) > 0 {
-		d := delays[min(attempt, len(delays)-1)]
-		attempt++
+		d := delays[min(backoffIdx, len(delays)-1)]
+		backoffIdx++
 		woke, cancelled := waitWithWakeDetection(ctx, d, w.waitClk)
 		if cancelled {
 			return
 		}
 		if woke {
 			slog.Info("secondary bootstrap retry: wake from sleep detected, resetting backoff", "account_id", w.accountID)
-			attempt = 0
+			backoffIdx = 0
 		}
 
 		pw, err := w.secrets.Get(fmt.Sprintf("account:%d", acc.ID))
@@ -423,7 +519,8 @@ func (w *AccountWorker) runSecondaryBootstrapRetry(ctx context.Context, acc stor
 			if ctx.Err() != nil {
 				return
 			}
-			slog.Warn("secondary bootstrap retry: secrets get failed", "account_id", w.accountID, "err", err)
+			consecutiveFailures++
+			slog.Warn("secondary bootstrap retry: secrets get failed", "account_id", w.accountID, "attempt", consecutiveFailures, "err", err)
 			w.setSecondaryError(err.Error())
 			continue
 		}
@@ -433,8 +530,19 @@ func (w *AccountWorker) runSecondaryBootstrapRetry(ctx context.Context, acc stor
 			if ctx.Err() != nil {
 				return
 			}
-			slog.Warn("secondary bootstrap retry: dial failed", "account_id", w.accountID, "attempt", attempt, "err", err)
-			w.setSecondaryError(err.Error())
+			consecutiveFailures++
+			isTransient := imap.IsTransientError(err)
+			threshold := w.transientThreshold()
+			slog.Warn("secondary bootstrap retry: dial failed",
+				"account_id", w.accountID,
+				"attempt", consecutiveFailures,
+				"transient", isTransient,
+				"threshold", threshold,
+				"err", err,
+			)
+			if !isTransient || consecutiveFailures >= threshold {
+				w.setSecondaryError(err.Error())
+			}
 			continue
 		}
 		stopClose := context.AfterFunc(ctx, func() { _ = c.Close() })
@@ -458,7 +566,7 @@ func (w *AccountWorker) runSecondaryBootstrapRetry(ctx context.Context, acc stor
 					continue
 				}
 				slog.Warn("secondary bootstrap retry folder failed", "account_id", w.accountID, "folder_id", f.id, "folder", f.info.Name, "err", serr)
-				if lastErr == nil {
+				if lastErr == nil || (imap.IsTransientError(lastErr) && !imap.IsTransientError(serr)) {
 					lastErr = serr
 				}
 				if c.IsClosed() {
@@ -480,7 +588,20 @@ func (w *AccountWorker) runSecondaryBootstrapRetry(ctx context.Context, acc stor
 			return
 		}
 		if lastErr != nil {
-			w.setSecondaryError(lastErr.Error())
+			consecutiveFailures++
+			isTransient := imap.IsTransientError(lastErr)
+			threshold := w.transientThreshold()
+			slog.Warn("secondary bootstrap retry pass failed",
+				"account_id", w.accountID,
+				"attempt", consecutiveFailures,
+				"transient", isTransient,
+				"threshold", threshold,
+				"remaining", len(pending),
+				"err", lastErr,
+			)
+			if !isTransient || consecutiveFailures >= threshold {
+				w.setSecondaryError(lastErr.Error())
+			}
 		}
 	}
 }

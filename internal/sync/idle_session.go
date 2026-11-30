@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io"
 	"log/slog"
 	"time"
 
@@ -52,7 +53,13 @@ func (w *AccountWorker) runIDLE(ctx context.Context, acc storage.AccountRow, fol
 		return
 	}
 
-	attempt := 0
+	delays := w.idleReconnectDelays
+	if len(delays) == 0 {
+		delays = idleReconnectDelays
+	}
+
+	backoffIdx := 0
+	transientFailures := 0
 	for {
 		select {
 		case <-ctx.Done():
@@ -61,7 +68,8 @@ func (w *AccountWorker) runIDLE(ctx context.Context, acc storage.AccountRow, fol
 		}
 
 		rejected, entered, sessionErr := w.runIDLESession(ctx, acc, pw, folder, role, func() {
-			attempt = 0
+			backoffIdx = 0
+			transientFailures = 0
 			w.setInboxState("ok", "")
 		})
 		if ctx.Err() != nil {
@@ -80,27 +88,53 @@ func (w *AccountWorker) runIDLE(ctx context.Context, acc storage.AccountRow, fol
 		}
 		if sessionErr == nil {
 			// Normal idleSessionMaxLifetime rotation: dial next session immediately.
-			attempt = 0
+			backoffIdx = 0
+			transientFailures = 0
 			continue
 		}
 
-		// If the active IDLE session dropped unexpectedly (e.g. server BYE/reset),
-		// allow one fast 100ms reconnect before surfacing an error; any Dial or
-		// pre-IDLE sync failure (entered=false) or second consecutive failure
-		// surfaces the error immediately so the UI never lies with "Synced".
+		// Suppress single/brief transient failures below threshold while logging
+		// every failure via slog.Warn. Permanent errors (e.g. LOGIN NO, SELECT NO,
+		// TLS cert mismatch) and persistent transient outages (>= threshold)
+		// surface "error" immediately and keep "error" without flickering back
+		// to "connecting" until an actual IDLE session succeeds.
 		var wait time.Duration
-		if entered && attempt == 0 {
-			w.setInboxState("connecting", "")
-			wait = 100 * time.Millisecond
-			attempt = 1
+		isTransient := imap.IsTransientError(sessionErr)
+		threshold := w.transientThreshold()
+		if isTransient {
+			transientFailures++
+			if transientFailures < threshold {
+				w.setInboxConnecting()
+				if entered && backoffIdx == 0 && transientFailures == 1 {
+					wait = 100 * time.Millisecond
+				} else {
+					wait = delays[min(backoffIdx, len(delays)-1)]
+					backoffIdx++
+				}
+				slog.Warn("IDLE transient error; reconnecting",
+					"account_id", acc.ID,
+					"folder", folder,
+					"attempt", transientFailures,
+					"threshold", threshold,
+					"retry_in", wait,
+					"err", sessionErr,
+				)
+			} else {
+				slog.Warn("IDLE persistent transient error; surfacing status error",
+					"account_id", acc.ID,
+					"folder", folder,
+					"attempt", transientFailures,
+					"threshold", threshold,
+					"err", sessionErr,
+				)
+				w.setInboxState("error", sessionErr.Error())
+				wait = delays[min(backoffIdx, len(delays)-1)]
+				backoffIdx++
+			}
 		} else {
 			w.setInboxState("error", sessionErr.Error())
-			idx := attempt
-			if idx >= len(idleReconnectDelays) {
-				idx = len(idleReconnectDelays) - 1
-			}
-			wait = idleReconnectDelays[idx]
-			attempt++
+			wait = delays[min(backoffIdx, len(delays)-1)]
+			backoffIdx++
 		}
 
 		woke, cancelled := waitWithWakeDetection(ctx, wait, w.waitClk)
@@ -109,7 +143,7 @@ func (w *AccountWorker) runIDLE(ctx context.Context, acc storage.AccountRow, fol
 		}
 		if woke {
 			slog.Info("IDLE reconnect: wake from sleep detected, resetting backoff", "account_id", acc.ID, "folder", folder)
-			attempt = 0
+			backoffIdx = 0
 		}
 	}
 }
@@ -222,7 +256,7 @@ func (w *AccountWorker) runIDLESession(
 					return false, entered, nil
 				}
 				if stopErr == nil {
-					stopErr = fmt.Errorf("IDLE connection closed")
+					stopErr = fmt.Errorf("IDLE connection closed: %w", io.ErrUnexpectedEOF)
 				}
 				if ctx.Err() == nil {
 					slog.Warn("IDLE session dropped", "account_id", acc.ID, "folder", folder, "err", stopErr)
